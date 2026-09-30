@@ -1,0 +1,8 @@
+{
+  "name": "aurora-loadgen",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Synthetic shoppers for the Aurora demo",
+  "main": "loadgen.js",
+  "scripts": { "start": "node loadgen.js" }
+}

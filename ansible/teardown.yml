@@ -1,0 +1,16 @@
+---
+- name: Remove the Aurora demo
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - vars/aurora.yml
+
+  tasks:
+    - name: Delete namespace {{ aurora_namespace }}
+      kubernetes.core.k8s:
+        state: absent
+        kind: Namespace
+        name: "{{ aurora_namespace }}"
+        wait: true
+        wait_timeout: 300

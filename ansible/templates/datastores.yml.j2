@@ -1,0 +1,124 @@
+{% macro labels(name, runtime) -%}
+app.kubernetes.io/name: {{ name }}
+app.kubernetes.io/part-of: {{ aurora_part_of }}
+app.kubernetes.io/component: datastore
+app.openshift.io/runtime: {{ runtime }}
+aiops.demo/managed: "true"
+{%- endmacro %}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: aurora-credentials
+  namespace: {{ aurora_namespace }}
+  labels:
+    app.kubernetes.io/part-of: {{ aurora_part_of }}
+type: Opaque
+stringData:
+  db-user: aurora
+  db-name: aurora
+  db-password: "{{ aurora_db_password }}"
+  redis-password: "{{ aurora_redis_password }}"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  namespace: {{ aurora_namespace }}
+  labels:
+    {{ labels('postgres', 'postgresql') | indent(4) }}
+  annotations:
+    aiops.demo/baseline-resources: '{{ baseline_resources.postgres | to_json }}'
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app.kubernetes.io/name: postgres }
+  template:
+    metadata:
+      labels:
+        {{ labels('postgres', 'postgresql') | indent(8) }}
+    spec:
+      containers:
+        - name: postgres
+          image: quay.io/sclorg/postgresql-15-c9s:latest
+          ports: [{ containerPort: 5432, name: postgres }]
+          env:
+            - { name: POSTGRESQL_USER, valueFrom: { secretKeyRef: { name: aurora-credentials, key: db-user } } }
+            - { name: POSTGRESQL_DATABASE, valueFrom: { secretKeyRef: { name: aurora-credentials, key: db-name } } }
+            - { name: POSTGRESQL_PASSWORD, valueFrom: { secretKeyRef: { name: aurora-credentials, key: db-password } } }
+          resources: {{ baseline_resources.postgres | to_json }}
+          readinessProbe:
+            exec: { command: [/usr/libexec/check-container] }
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket: { port: 5432 }
+            initialDelaySeconds: 30
+            periodSeconds: 15
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/pgsql/data }
+      volumes:
+        - name: data
+          emptyDir: {}   # demo only: data is re-seeded on restart
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: {{ aurora_namespace }}
+  labels:
+    app.kubernetes.io/part-of: {{ aurora_part_of }}
+spec:
+  selector: { app.kubernetes.io/name: postgres }
+  ports: [{ name: postgres, port: 5432, targetPort: 5432 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  namespace: {{ aurora_namespace }}
+  labels:
+    {{ labels('redis', 'redis') | indent(4) }}
+  annotations:
+    aiops.demo/baseline-resources: '{{ baseline_resources.redis | to_json }}'
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app.kubernetes.io/name: redis }
+  template:
+    metadata:
+      labels:
+        {{ labels('redis', 'redis') | indent(8) }}
+    spec:
+      containers:
+        - name: redis
+          image: quay.io/sclorg/redis-7-c9s:latest
+          ports: [{ containerPort: 6379, name: redis }]
+          env:
+            - { name: REDIS_PASSWORD, valueFrom: { secretKeyRef: { name: aurora-credentials, key: redis-password } } }
+          resources: {{ baseline_resources.redis | to_json }}
+          readinessProbe:
+            tcpSocket: { port: 6379 }
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket: { port: 6379 }
+            initialDelaySeconds: 15
+            periodSeconds: 15
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/redis/data }
+      volumes:
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: {{ aurora_namespace }}
+  labels:
+    app.kubernetes.io/part-of: {{ aurora_part_of }}
+spec:
+  selector: { app.kubernetes.io/name: redis }
+  ports: [{ name: redis, port: 6379, targetPort: 6379 }]

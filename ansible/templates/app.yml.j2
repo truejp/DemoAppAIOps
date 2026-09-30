@@ -1,0 +1,239 @@
+{#- Aurora application services: frontend, catalog, orders, loadgen -#}
+{% macro image(svc) -%}
+{% if build_images | bool %}image-registry.openshift-image-registry.svc:5000/{{ aurora_namespace }}/aurora-{{ svc }}:latest{% else %}{{ image_registry }}/aurora-{{ svc }}:{{ image_tag }}{% endif %}
+{%- endmacro %}
+{% macro labels(name, runtime) -%}
+app.kubernetes.io/name: {{ name }}
+app.kubernetes.io/part-of: {{ aurora_part_of }}
+app.kubernetes.io/component: service
+app.kubernetes.io/version: "{{ aurora_version }}"
+app.openshift.io/runtime: {{ runtime }}
+aiops.demo/managed: "true"
+{%- endmacro %}
+{% macro instana_env(svc) -%}
+- name: INSTANA_ENABLED
+  value: "{{ instana_enabled | bool | lower }}"
+- name: INSTANA_SERVICE_NAME
+  value: {{ svc }}
+- name: INSTANA_AGENT_HOST
+  valueFrom: { fieldRef: { fieldPath: status.hostIP } }
+- name: APP_VERSION
+  value: "{{ aurora_version }}"
+- name: MEMORY_LIMIT_BYTES
+  valueFrom: { resourceFieldRef: { containerName: {{ svc }}, resource: limits.memory } }
+{%- endmacro %}
+{% macro http_probes(ready_path) -%}
+readinessProbe:
+  httpGet: { path: {{ ready_path }}, port: http }
+  periodSeconds: 5
+  timeoutSeconds: 2
+  failureThreshold: 3
+livenessProbe:
+  httpGet: { path: /healthz, port: http }
+  initialDelaySeconds: 15
+  periodSeconds: 10
+  timeoutSeconds: 2
+  failureThreshold: 3
+{%- endmacro %}
+---
+# ----------------------------------------------------------------- frontend RBAC (read-only pod view)
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: aurora-frontend
+  namespace: {{ aurora_namespace }}
+  labels: { app.kubernetes.io/part-of: {{ aurora_part_of }} }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: aurora-pod-viewer
+  namespace: {{ aurora_namespace }}
+  labels: { app.kubernetes.io/part-of: {{ aurora_part_of }} }
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list]
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: aurora-frontend-pod-viewer
+  namespace: {{ aurora_namespace }}
+  labels: { app.kubernetes.io/part-of: {{ aurora_part_of }} }
+subjects:
+  - kind: ServiceAccount
+    name: aurora-frontend
+    namespace: {{ aurora_namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: aurora-pod-viewer
+---
+# ----------------------------------------------------------------- frontend
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+  namespace: {{ aurora_namespace }}
+  labels:
+    {{ labels('frontend', 'nodejs') | indent(4) }}
+  annotations:
+    aiops.demo/baseline-resources: '{{ baseline_resources.frontend | to_json }}'
+    app.openshift.io/connects-to: '[{"apiVersion":"apps/v1","kind":"Deployment","name":"catalog"},{"apiVersion":"apps/v1","kind":"Deployment","name":"orders"}]'
+spec:
+  replicas: 1
+  strategy: { type: Recreate }   # single replica: make failures visible instead of hiding them behind the old pod
+  selector:
+    matchLabels: { app.kubernetes.io/name: frontend }
+  template:
+    metadata:
+      labels:
+        {{ labels('frontend', 'nodejs') | indent(8) }}
+    spec:
+      serviceAccountName: aurora-frontend
+      containers:
+        - name: frontend
+          image: {{ image('frontend') }}
+          imagePullPolicy: Always
+          ports: [{ containerPort: 8080, name: http }]
+          env:
+            {{ instana_env('frontend') | indent(12) }}
+            - { name: CATALOG_URL, value: "http://catalog:8080" }
+            - { name: ORDERS_URL, value: "http://orders:8080" }
+            - { name: APP_PART_OF, value: "{{ aurora_part_of }}" }
+            - { name: INSTANA_EUM_KEY, value: "{{ instana_eum_key }}" }
+            - { name: INSTANA_EUM_URL, value: "{{ instana_eum_url }}" }
+          resources: {{ baseline_resources.frontend | to_json }}
+          {{ http_probes('/readyz') | indent(10) }}
+---
+# ----------------------------------------------------------------- catalog
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: catalog
+  namespace: {{ aurora_namespace }}
+  labels:
+    {{ labels('catalog', 'python') | indent(4) }}
+  annotations:
+    aiops.demo/baseline-resources: '{{ baseline_resources.catalog | to_json }}'
+    app.openshift.io/connects-to: '[{"apiVersion":"apps/v1","kind":"Deployment","name":"postgres"}]'
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app.kubernetes.io/name: catalog }
+  template:
+    metadata:
+      labels:
+        {{ labels('catalog', 'python') | indent(8) }}
+    spec:
+      containers:
+        - name: catalog
+          image: {{ image('catalog') }}
+          imagePullPolicy: Always
+          ports: [{ containerPort: 8080, name: http }]
+          env:
+            {{ instana_env('catalog') | indent(12) }}
+            - { name: DB_HOST, value: postgres }
+            - { name: DB_USER, valueFrom: { secretKeyRef: { name: aurora-credentials, key: db-user } } }
+            - { name: DB_NAME, valueFrom: { secretKeyRef: { name: aurora-credentials, key: db-name } } }
+            - { name: DB_PASSWORD, valueFrom: { secretKeyRef: { name: aurora-credentials, key: db-password } } }
+            - { name: CACHE_WARMUP_MB, value: "{{ catalog_cache_warmup_mb }}" }
+          resources: {{ baseline_resources.catalog | to_json }}
+          {{ http_probes('/readyz') | indent(10) }}
+---
+# ----------------------------------------------------------------- orders
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders
+  namespace: {{ aurora_namespace }}
+  labels:
+    {{ labels('orders', 'nodejs') | indent(4) }}
+  annotations:
+    aiops.demo/baseline-resources: '{{ baseline_resources.orders | to_json }}'
+    app.openshift.io/connects-to: '[{"apiVersion":"apps/v1","kind":"Deployment","name":"redis"},{"apiVersion":"apps/v1","kind":"Deployment","name":"catalog"}]'
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app.kubernetes.io/name: orders }
+  template:
+    metadata:
+      labels:
+        {{ labels('orders', 'nodejs') | indent(8) }}
+    spec:
+      containers:
+        - name: orders
+          image: {{ image('orders') }}
+          imagePullPolicy: Always
+          ports: [{ containerPort: 8080, name: http }]
+          env:
+            {{ instana_env('orders') | indent(12) }}
+            - { name: CATALOG_URL, value: "http://catalog:8080" }
+            - { name: REDIS_HOST, value: redis }
+            - { name: REDIS_PASSWORD, valueFrom: { secretKeyRef: { name: aurora-credentials, key: redis-password } } }
+          resources: {{ baseline_resources.orders | to_json }}
+          {{ http_probes('/readyz') | indent(10) }}
+---
+# ----------------------------------------------------------------- loadgen (synthetic shoppers)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: loadgen
+  namespace: {{ aurora_namespace }}
+  labels:
+    {{ labels('loadgen', 'nodejs') | indent(4) }}
+  annotations:
+    aiops.demo/baseline-resources: '{{ baseline_resources.loadgen | to_json }}'
+    app.openshift.io/connects-to: '[{"apiVersion":"apps/v1","kind":"Deployment","name":"frontend"}]'
+spec:
+  replicas: {{ 1 if loadgen_enabled | bool else 0 }}
+  selector:
+    matchLabels: { app.kubernetes.io/name: loadgen }
+  template:
+    metadata:
+      labels:
+        {{ labels('loadgen', 'nodejs') | indent(8) }}
+    spec:
+      containers:
+        - name: loadgen
+          image: {{ image('loadgen') }}
+          imagePullPolicy: Always
+          env:
+            - { name: TARGET_URL, value: "http://frontend:8080" }
+            - { name: USERS, value: "{{ loadgen_users }}" }
+          resources: {{ baseline_resources.loadgen | to_json }}
+{% for svc in ['frontend', 'catalog', 'orders'] %}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ svc }}
+  namespace: {{ aurora_namespace }}
+  labels:
+    app.kubernetes.io/name: {{ svc }}
+    app.kubernetes.io/part-of: {{ aurora_part_of }}
+spec:
+  selector: { app.kubernetes.io/name: {{ svc }} }
+  ports: [{ name: http, port: 8080, targetPort: http }]
+{% endfor %}
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: aurora
+  namespace: {{ aurora_namespace }}
+  labels:
+    app.kubernetes.io/name: frontend
+    app.kubernetes.io/part-of: {{ aurora_part_of }}
+spec:
+  to: { kind: Service, name: frontend }
+  port: { targetPort: http }
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect

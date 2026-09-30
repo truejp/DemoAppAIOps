@@ -1,0 +1,199 @@
+---
+# Zero-touch remediation for the Aurora demo.
+#
+# Triggered by Event-Driven Ansible when Instana raises an issue (or run manually).
+# It never trusts the alert payload blindly — it re-diagnoses the namespace:
+#
+#   1. Diagnose  every managed Deployment: resource drift vs. the baseline annotation,
+#                CrashLoopBackOff, recent OOMKills, missing replicas, active chaos flags.
+#   2. Remediate restore baseline resources (drift) or restart (crash without drift),
+#                then switch off faulty runtime flags.
+#   3. Verify    wait for rollouts and confirm every service reports UP through the route.
+#   4. Report    print a summary and (optionally) mark the fix as a release in Instana.
+- name: Zero-touch remediation for Aurora
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - vars/aurora.yml
+  vars:
+    instana_issue: {}            # injected by the EDA rulebook
+    target_deployment: ""        # optionally limit remediation to one deployment
+    oom_lookback_minutes: 15
+
+  tasks:
+    - name: Triggering Instana issue
+      when: instana_issue | length > 0
+      ansible.builtin.debug:
+        msg:
+          - "Issue:    {{ instana_issue.text | default('n/a') }} ({{ instana_issue.severity | default('?') }})"
+          - "Entity:   {{ instana_issue.entityLabel | default(instana_issue.entity | default('n/a')) }}"
+          - "Link:     {{ instana_issue.link | default('n/a') }}"
+
+    # ================================================================= 1. diagnose
+    - name: Get managed deployments
+      kubernetes.core.k8s_info:
+        kind: Deployment
+        namespace: "{{ aurora_namespace }}"
+        label_selectors:
+          - aiops.demo/managed=true
+      register: deployments
+
+    - name: Compute OOM look-back window
+      ansible.builtin.set_fact:
+        findings: []
+        oom_since: "{{ '%Y-%m-%dT%H:%M:%SZ' | strftime((lookup('ansible.builtin.pipe', 'date -u +%s') | int) - (oom_lookback_minutes | int) * 60, utc=true) }}"
+
+    - name: Diagnose each deployment
+      ansible.builtin.include_tasks: tasks/diagnose.yml
+      loop: >-
+        {{ deployments.resources if target_deployment | length == 0
+           else deployments.resources | selectattr('metadata.name', 'equalto', target_deployment) | list }}
+      loop_control:
+        loop_var: dep
+        label: "{{ dep.metadata.name }}"
+
+    - name: Read route
+      kubernetes.core.k8s_info:
+        api_version: route.openshift.io/v1
+        kind: Route
+        namespace: "{{ aurora_namespace }}"
+        name: aurora
+      register: route
+
+    - name: Set application URL
+      ansible.builtin.set_fact:
+        app_url: "https://{{ route.resources[0].spec.host }}"
+
+    - name: Read runtime chaos flags
+      ansible.builtin.uri:
+        url: "{{ app_url }}/api/chaos"
+        validate_certs: false
+        timeout: 10
+      register: chaos_state
+      failed_when: false
+
+    - name: Evaluate chaos flags
+      ansible.builtin.set_fact:
+        chaos_active: >-
+          {{ (chaos_state.json.catalog.latency_ms | default(0)) > 0
+             or (chaos_state.json.catalog.memory_leak | default(false))
+             or (chaos_state.json.orders.error_rate | default(0)) > 0
+             or (chaos_state.json.orders.latency_ms | default(0)) > 0 }}
+        actionable: "{{ findings | rejectattr('action', 'equalto', 'none') | list }}"
+
+    - name: Diagnosis
+      ansible.builtin.debug:
+        msg: >-
+          {{ findings | map(attribute='summary') | list
+             + ['runtime chaos flags: ' ~ ('ACTIVE ' ~ (chaos_state.json | default({}) | to_json) if chaos_active else 'none')] }}
+
+    - name: Nothing to do
+      when: actionable | length == 0 and not chaos_active
+      ansible.builtin.debug:
+        msg: "All managed deployments match their baseline and are healthy. No action taken."
+
+    # ================================================================= 2. remediate
+    - name: Restore baseline resources
+      kubernetes.core.k8s_json_patch:
+        kind: Deployment
+        namespace: "{{ aurora_namespace }}"
+        name: "{{ item.name }}"
+        patch:
+          - op: replace
+            path: "/spec/template/spec/containers/{{ item.container_index }}/resources"
+            value: "{{ item.baseline }}"
+      loop: "{{ actionable | selectattr('action', 'equalto', 'restore_baseline') | list }}"
+      loop_control:
+        label: "{{ item.name }}: {{ item.current | to_json }} -> {{ item.baseline | to_json }}"
+
+    - name: Restart crashing deployments
+      kubernetes.core.k8s:
+        state: patched
+        kind: Deployment
+        namespace: "{{ aurora_namespace }}"
+        name: "{{ item.name }}"
+        definition:
+          spec:
+            template:
+              metadata:
+                annotations:
+                  aiops.demo/remediated-at: "{{ lookup('ansible.builtin.pipe', 'date -u +%Y-%m-%dT%H:%M:%SZ') }}"
+      loop: "{{ actionable | selectattr('action', 'equalto', 'restart') | list }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    # ================================================================= 3. verify
+    - name: Wait for remediated deployments to roll out
+      kubernetes.core.k8s_info:
+        kind: Deployment
+        namespace: "{{ aurora_namespace }}"
+        name: "{{ item.name }}"
+      register: rollout
+      until: >-
+        rollout.resources[0].status.observedGeneration | default(0) >= rollout.resources[0].metadata.generation
+        and rollout.resources[0].status.updatedReplicas | default(0) == rollout.resources[0].spec.replicas
+        and rollout.resources[0].status.readyReplicas | default(0) == rollout.resources[0].spec.replicas
+        and rollout.resources[0].status.unavailableReplicas | default(0) == 0
+      retries: 60
+      delay: 5
+      loop: "{{ actionable }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Switch off faulty runtime flags
+      when: chaos_active or actionable | length > 0
+      ansible.builtin.uri:
+        url: "{{ app_url }}/api/chaos/reset"
+        method: POST
+        validate_certs: false
+        timeout: 10
+      register: chaos_reset
+      until: chaos_reset.json.catalog | default('') == 'fulfilled' and chaos_reset.json.orders | default('') == 'fulfilled'
+      retries: 12
+      delay: 5
+
+    - name: Verify all services report UP
+      ansible.builtin.uri:
+        url: "{{ app_url }}/api/status"
+        validate_certs: false
+        timeout: 10
+      register: status
+      until: >-
+        status.status == 200
+        and status.json.services | default([{'status': 'unknown'}]) | rejectattr('status', 'equalto', 'up') | list | length == 0
+      retries: 24
+      delay: 5
+
+    # ================================================================= 4. report
+    - name: Remediation summary
+      ansible.builtin.set_fact:
+        remediation_summary: >-
+          {{ (actionable | map(attribute='name') | zip(actionable | map(attribute='action'))
+              | map('join', ': ') | list)
+             + (['runtime chaos flags reset'] if chaos_active else []) }}
+
+    - name: Report
+      ansible.builtin.debug:
+        msg:
+          - "Remediation complete — all services UP."
+          - "Actions: {{ remediation_summary | join(', ') if remediation_summary | length > 0 else 'none' }}"
+          - "Services: {{ status.json.services | map(attribute='name') | zip(status.json.services | map(attribute='status')) | map('join', '=') | join(', ') }}"
+          - "App: {{ app_url }}/#ops"
+
+    - name: Mark remediation as a release in Instana
+      when:
+        - instana_api_url | length > 0
+        - instana_api_token | length > 0
+        - remediation_summary | length > 0
+      ansible.builtin.uri:
+        url: "{{ instana_api_url | regex_replace('/$', '') }}/api/releases"
+        method: POST
+        headers:
+          Authorization: "apiToken {{ instana_api_token }}"
+        body_format: json
+        body:
+          name: "AAP auto-remediation: {{ remediation_summary | join(', ') }}"
+          start: "{{ (lookup('ansible.builtin.pipe', 'date -u +%s') | int) * 1000 }}"
+        status_code: [200, 201]
+      failed_when: false

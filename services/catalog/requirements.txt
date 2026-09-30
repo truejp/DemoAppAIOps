@@ -1,0 +1,4 @@
+flask==3.0.3
+waitress==3.0.2
+psycopg2-binary==2.9.10
+instana>=3.0.0

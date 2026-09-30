@@ -1,0 +1,168 @@
+---
+# Configure Automation Controller for the Aurora demo (configuration as code).
+#
+# Run from your workstation (not from AAP):
+#   ansible-galaxy collection install ansible.controller   # or: awx.awx
+#   export CONTROLLER_HOST=https://aap.example.com CONTROLLER_USERNAME=admin CONTROLLER_PASSWORD=...
+#   ansible-playbook ansible/aap/configure_controller.yml \
+#     -e openshift_api_url=https://api.cluster.example.com:6443 \
+#     -e openshift_token=sha256~... \
+#     [-e instana_api_url=https://tenant-unit.instana.io -e instana_api_token=...]
+#
+# The token needs admin rights on the demo namespace (and namespace creation,
+# or create the namespace upfront). A dedicated ServiceAccount works well — see README.
+- name: Configure Automation Controller for Aurora
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  collections:
+    - ansible.controller
+    - awx.awx
+  vars:
+    organization: Default
+    project_name: Aurora AIOps Demo
+    project_scm_url: https://github.com/truejp/DemoAppAIOps.git
+    project_scm_branch: main
+    inventory_name: Aurora - localhost
+    openshift_credential_name: Aurora - OpenShift
+    instana_credential_name: Aurora - Instana API
+    execution_environment: Default execution environment
+    openshift_api_url: "{{ undef(hint='Pass -e openshift_api_url=https://api.<cluster>:6443') }}"
+    openshift_token: "{{ undef(hint='Pass -e openshift_token=<bearer token>') }}"
+    openshift_verify_ssl: false
+    instana_api_url: ""
+    instana_api_token: ""
+
+  tasks:
+    - name: Project
+      project:
+        name: "{{ project_name }}"
+        organization: "{{ organization }}"
+        scm_type: git
+        scm_url: "{{ project_scm_url }}"
+        scm_branch: "{{ project_scm_branch }}"
+        scm_update_on_launch: true
+        scm_update_cache_timeout: 60
+        wait: true
+
+    - name: Inventory
+      inventory:
+        name: "{{ inventory_name }}"
+        organization: "{{ organization }}"
+
+    - name: Localhost host
+      host:
+        name: localhost
+        inventory: "{{ inventory_name }}"
+        variables:
+          ansible_connection: local
+          ansible_python_interpreter: "{{ '{{' }} ansible_playbook_python {{ '}}' }}"
+
+    - name: OpenShift credential
+      credential:
+        name: "{{ openshift_credential_name }}"
+        organization: "{{ organization }}"
+        credential_type: OpenShift or Kubernetes API Bearer Token
+        inputs:
+          host: "{{ openshift_api_url }}"
+          bearer_token: "{{ openshift_token }}"
+          verify_ssl: "{{ openshift_verify_ssl }}"
+      no_log: true
+
+    - name: Instana API credential
+      when: instana_api_token | length > 0
+      block:
+        - name: Instana API credential type
+          credential_type:
+            name: Instana API
+            kind: cloud
+            inputs:
+              fields:
+                - { id: url, type: string, label: Instana base URL }
+                - { id: token, type: string, label: API token, secret: true }
+              required: [url, token]
+            injectors:
+              extra_vars:
+                instana_api_url: "{{ '{{' }} url {{ '}}' }}"
+                instana_api_token: "{{ '{{' }} token {{ '}}' }}"
+
+        - name: Instana API credential
+          credential:
+            name: "{{ instana_credential_name }}"
+            organization: "{{ organization }}"
+            credential_type: Instana API
+            inputs:
+              url: "{{ instana_api_url }}"
+              token: "{{ instana_api_token }}"
+          no_log: true
+
+    - name: Job template - Deploy
+      job_template:
+        name: Aurora - Deploy
+        description: Build and deploy the Aurora demo application on OpenShift
+        organization: "{{ organization }}"
+        project: "{{ project_name }}"
+        playbook: ansible/deploy.yml
+        inventory: "{{ inventory_name }}"
+        execution_environment: "{{ execution_environment }}"
+        credentials: ["{{ openshift_credential_name }}"]
+        ask_variables_on_launch: true
+        survey_enabled: true
+        survey_spec:
+          name: Deploy
+          description: Deployment options
+          spec:
+            - { question_name: Namespace, variable: aurora_namespace, type: text, default: aurora-aiops, required: true }
+            - { question_name: Rebuild images from Git, variable: rebuild_images, type: multiplechoice, choices: ["false", "true"], default: "false", required: true }
+            - { question_name: Instana EUM key (optional), variable: instana_eum_key, type: text, default: "", required: false }
+            - { question_name: Instana EUM reporting URL (optional), variable: instana_eum_url, type: text, default: "", required: false }
+
+    - name: Job template - Inject Failure
+      job_template:
+        name: Aurora - Inject Failure
+        description: Chaos drill — break the Aurora demo on purpose
+        organization: "{{ organization }}"
+        project: "{{ project_name }}"
+        playbook: ansible/inject_failure.yml
+        inventory: "{{ inventory_name }}"
+        execution_environment: "{{ execution_environment }}"
+        credentials: ["{{ openshift_credential_name }}"]
+        survey_enabled: true
+        survey_spec:
+          name: Inject failure
+          description: What should break?
+          spec:
+            - { question_name: Failure type, variable: failure_type, type: multiplechoice, choices: [oom, cpu_starvation, memory_leak], default: oom, required: true }
+            - { question_name: Target service, variable: target_service, type: multiplechoice, choices: [catalog, orders, frontend], default: catalog, required: true }
+
+    - name: Job template - Remediate
+      job_template:
+        name: Aurora - Remediate
+        description: Zero-touch remediation (triggered by EDA from Instana alerts)
+        organization: "{{ organization }}"
+        project: "{{ project_name }}"
+        playbook: ansible/remediate.yml
+        inventory: "{{ inventory_name }}"
+        execution_environment: "{{ execution_environment }}"
+        credentials: >-
+          {{ [openshift_credential_name] + ([instana_credential_name] if instana_api_token | length > 0 else []) }}
+        ask_variables_on_launch: true   # EDA passes instana_issue as extra var
+        allow_simultaneous: false
+
+    - name: Job template - Teardown
+      job_template:
+        name: Aurora - Teardown
+        description: Delete the Aurora demo namespace
+        organization: "{{ organization }}"
+        project: "{{ project_name }}"
+        playbook: ansible/teardown.yml
+        inventory: "{{ inventory_name }}"
+        execution_environment: "{{ execution_environment }}"
+        credentials: ["{{ openshift_credential_name }}"]
+        ask_variables_on_launch: true
+
+    - name: Next steps
+      ansible.builtin.debug:
+        msg:
+          - "Controller configured. Launch 'Aurora - Deploy' to install the app."
+          - "Then set up Event-Driven Ansible with rulebooks/instana_remediation.yml (see README)."

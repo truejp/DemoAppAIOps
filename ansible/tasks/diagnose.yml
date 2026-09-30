@@ -1,0 +1,50 @@
+---
+# Diagnose one Deployment (loop_var: dep) and append a finding to `findings`.
+- name: "{{ dep.metadata.name }} | collect pods"
+  kubernetes.core.k8s_info:
+    kind: Pod
+    namespace: "{{ aurora_namespace }}"
+    label_selectors:
+      - "app.kubernetes.io/name={{ dep.metadata.name }}"
+  register: dep_pods
+
+- name: "{{ dep.metadata.name }} | evaluate"
+  vars:
+    containers: "{{ dep.spec.template.spec.containers }}"
+    container_index: "{{ (containers | map(attribute='name') | list).index(dep.metadata.name) if dep.metadata.name in (containers | map(attribute='name') | list) else 0 }}"
+    current: "{{ containers[container_index | int].resources | default({}) }}"
+    baseline: "{{ (dep.metadata.annotations | default({})).get('aiops.demo/baseline-resources', '{}') | from_json }}"
+    statuses: "{{ dep_pods.resources | map(attribute='status') | map(attribute='containerStatuses', default=[]) | flatten }}"
+    restarts: "{{ statuses | map(attribute='restartCount') | sum }}"
+    oom_recent: >-
+      {{ statuses | selectattr('lastState.terminated', 'defined')
+         | map(attribute='lastState.terminated') | selectattr('reason', 'equalto', 'OOMKilled')
+         | map(attribute='finishedAt') | select('ge', oom_since) | list | length > 0 }}
+    crashloop: >-
+      {{ statuses | selectattr('state.waiting', 'defined') | map(attribute='state.waiting.reason')
+         | select('in', ['CrashLoopBackOff', 'OOMKilled', 'Error', 'RunContainerError']) | list | length > 0 }}
+    missing_replicas: "{{ (dep.status.readyReplicas | default(0)) < (dep.spec.replicas | default(1)) }}"
+    drift: "{{ baseline | length > 0 and current != baseline }}"
+    decision: >-
+      {{ 'restore_baseline' if drift | bool
+         else 'restart' if (crashloop | bool or oom_recent | bool or missing_replicas | bool)
+         else 'none' }}
+  ansible.builtin.set_fact:
+    findings: >-
+      {{ findings + [{
+           'name': dep.metadata.name,
+           'container_index': container_index | int,
+           'current': current,
+           'baseline': baseline,
+           'drift': drift | bool,
+           'crashloop': crashloop | bool,
+           'oom_recent': oom_recent | bool,
+           'missing_replicas': missing_replicas | bool,
+           'restarts': restarts | int,
+           'action': decision | trim,
+           'summary': dep.metadata.name ~ ': action=' ~ (decision | trim)
+                      ~ ' drift=' ~ (drift | bool) ~ ' crashloop=' ~ (crashloop | bool)
+                      ~ ' oom_recent=' ~ (oom_recent | bool) ~ ' missing_replicas=' ~ (missing_replicas | bool)
+                      ~ ' restarts=' ~ restarts
+                      ~ (' limits ' ~ (current.limits | default({}) | to_json) ~ ' vs baseline ' ~ (baseline.limits | default({}) | to_json) if drift | bool else '')
+         }] }}

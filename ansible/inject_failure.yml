@@ -1,0 +1,64 @@
+---
+# Break things on purpose — the "before" part of the AIOps story.
+#
+#   failure_type=oom             lower the memory limit below the working set -> OOMKilled / CrashLoopBackOff
+#   failure_type=cpu_starvation  throttle CPU to 10m -> probes time out, latency explodes, restarts
+#   failure_type=memory_leak     switch on the catalog's memory-leak flag -> OOMKilled after ~1 minute
+#
+# Equivalent manual command for the main scenario:
+#   oc -n aurora-aiops set resources deployment/catalog --limits=memory=64Mi --requests=memory=32Mi
+- name: Inject a failure into the Aurora demo
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - vars/aurora.yml
+  vars:
+    failure_type: oom
+    target_service: catalog
+
+  tasks:
+    - name: Validate input
+      ansible.builtin.assert:
+        that:
+          - failure_type in ['oom', 'cpu_starvation', 'memory_leak']
+          - target_service in baseline_resources
+          - failure_type != 'memory_leak' or target_service == 'catalog'
+        fail_msg: "Unsupported failure_type/target_service combination: {{ failure_type }}/{{ target_service }}"
+
+    - name: Squeeze resource limits of {{ target_service }}
+      when: failure_type in failure_presets
+      kubernetes.core.k8s:
+        state: patched
+        kind: Deployment
+        namespace: "{{ aurora_namespace }}"
+        name: "{{ target_service }}"
+        definition:
+          spec:
+            template:
+              spec:
+                containers:
+                  - name: "{{ target_service }}"
+                    resources: "{{ baseline_resources[target_service] | combine(failure_presets[failure_type], recursive=true) }}"
+
+    - name: Read route
+      when: failure_type == 'memory_leak'
+      kubernetes.core.k8s_info:
+        api_version: route.openshift.io/v1
+        kind: Route
+        namespace: "{{ aurora_namespace }}"
+        name: aurora
+      register: route
+
+    - name: Enable the catalog memory leak
+      when: failure_type == 'memory_leak'
+      ansible.builtin.uri:
+        url: "https://{{ route.resources[0].spec.host }}/api/chaos/catalog"
+        method: POST
+        body_format: json
+        body: { memory_leak: true }
+        validate_certs: false
+
+    - name: Failure injected
+      ansible.builtin.debug:
+        msg: "Injected '{{ failure_type }}' into {{ target_service }} in namespace {{ aurora_namespace }}. Watch the Ops Console and Instana."

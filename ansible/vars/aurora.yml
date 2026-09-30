@@ -1,0 +1,64 @@
+---
+# Aurora demo — central configuration.
+# Every value can be overridden via AAP job template extra vars / survey.
+
+aurora_namespace: aurora-aiops
+aurora_part_of: aurora            # value of app.kubernetes.io/part-of on every resource
+aurora_version: "1.0.0"
+
+# --- Images ------------------------------------------------------------------
+# build_images: true  -> OpenShift BuildConfigs build the images from Git (no registry needed)
+# build_images: false -> pull pre-built images from {{ image_registry }}/aurora-<service>:{{ image_tag }}
+build_images: true
+rebuild_images: false              # start fresh builds even if images already exist
+git_repo_url: https://github.com/truejp/DemoAppAIOps.git
+git_ref: main
+image_registry: quay.io/CHANGE_ME
+image_tag: latest
+
+# --- Instana -----------------------------------------------------------------
+# The Instana agent (DaemonSet) is expected to be installed on the cluster already.
+instana_enabled: true
+instana_eum_key: ""                # Website monitoring key (optional)
+instana_eum_url: ""                # e.g. https://eum-<region>-saas.instana.io
+# Optional: post a release marker to Instana after each remediation
+instana_api_url: ""                # e.g. https://<tenant>-<unit>.instana.io
+instana_api_token: ""
+
+# --- Workload tuning ---------------------------------------------------------
+catalog_cache_warmup_mb: 96        # memory the catalog allocates at startup
+loadgen_enabled: true
+loadgen_users: 3
+
+# --- Baseline ("known good") resources ---------------------------------------
+# Written into each Deployment as the annotation aiops.demo/baseline-resources.
+# The remediation playbook restores these when it detects drift.
+# Keep quantities canonical (e.g. 500m, 256Mi) so drift detection compares cleanly.
+baseline_resources:
+  frontend:
+    requests: { cpu: 50m, memory: 128Mi }
+    limits: { cpu: 500m, memory: 256Mi }
+  catalog:
+    requests: { cpu: 50m, memory: 192Mi }
+    limits: { cpu: 500m, memory: 320Mi }
+  orders:
+    requests: { cpu: 50m, memory: 128Mi }
+    limits: { cpu: 500m, memory: 256Mi }
+  loadgen:
+    requests: { cpu: 10m, memory: 48Mi }
+    limits: { cpu: 200m, memory: 128Mi }
+  postgres:
+    requests: { cpu: 50m, memory: 128Mi }
+    limits: { cpu: "1", memory: 512Mi }
+  redis:
+    requests: { cpu: 20m, memory: 32Mi }
+    limits: { cpu: 200m, memory: 128Mi }
+
+# --- Failure injection presets (inject_failure.yml) ---------------------------
+failure_presets:
+  oom:                             # catalog needs ~96 MiB cache + runtime -> instant OOMKill
+    requests: { memory: 32Mi }
+    limits: { memory: 64Mi }
+  cpu_starvation:                  # extreme CFS throttling -> probes time out, latency explodes
+    requests: { cpu: 5m }
+    limits: { cpu: 10m }

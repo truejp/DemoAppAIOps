@@ -1,0 +1,14 @@
+{
+  "name": "aurora-orders",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Aurora orders service (Node.js, Express, Redis)",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "dependencies": {
+    "@instana/collector": "^6.8.0",
+    "axios": "^1.7.7",
+    "express": "^4.21.1",
+    "ioredis": "^5.4.1"
+  }
+}

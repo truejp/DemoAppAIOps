@@ -1,0 +1,170 @@
+---
+# Deploy (or update) the Aurora demo application on OpenShift.
+#
+# Credentials: uses the standard K8S_AUTH_* environment variables, which the AAP
+# credential type "OpenShift or Kubernetes API Bearer Token" injects automatically.
+# Locally: `oc login ...` first, kubernetes.core then picks up ~/.kube/config.
+- name: Deploy Aurora demo application
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - vars/aurora.yml
+
+  tasks:
+    - name: Ensure namespace exists
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Namespace
+          metadata:
+            name: "{{ aurora_namespace }}"
+            labels:
+              app.kubernetes.io/part-of: "{{ aurora_part_of }}"
+
+    # ------------------------------------------------------------- credentials
+    - name: Look up existing credentials
+      kubernetes.core.k8s_info:
+        kind: Secret
+        namespace: "{{ aurora_namespace }}"
+        name: aurora-credentials
+      register: existing_secret
+
+    - name: Reuse existing passwords or generate new ones
+      ansible.builtin.set_fact:
+        aurora_db_password: >-
+          {{ existing_secret.resources[0].data['db-password'] | b64decode
+             if existing_secret.resources | length > 0
+             else lookup('ansible.builtin.password', '/dev/null', length=20, chars=['ascii_letters', 'digits']) }}
+        aurora_redis_password: >-
+          {{ existing_secret.resources[0].data['redis-password'] | b64decode
+             if existing_secret.resources | length > 0
+             else lookup('ansible.builtin.password', '/dev/null', length=20, chars=['ascii_letters', 'digits']) }}
+      no_log: true
+
+    # ------------------------------------------------------------- images
+    - name: Build images in-cluster
+      when: build_images | bool
+      block:
+        - name: Create ImageStreams and BuildConfigs
+          kubernetes.core.k8s:
+            state: present
+            template: templates/builds.yml.j2
+
+        - name: Start fresh builds
+          when: rebuild_images | bool
+          kubernetes.core.k8s:
+            state: present
+            definition:
+              apiVersion: build.openshift.io/v1
+              kind: Build
+              metadata:
+                name: "aurora-{{ item }}-{{ lookup('pipe', 'date +%s') }}"
+                namespace: "{{ aurora_namespace }}"
+                labels:
+                  app.kubernetes.io/part-of: "{{ aurora_part_of }}"
+                  buildconfig: "aurora-{{ item }}"
+                  openshift.io/build-config.name: "aurora-{{ item }}"
+                annotations:
+                  openshift.io/build-config.name: "aurora-{{ item }}"
+              spec:
+                source:
+                  type: Git
+                  git: { uri: "{{ git_repo_url }}", ref: "{{ git_ref }}" }
+                  contextDir: "services/{{ item }}"
+                strategy:
+                  type: Docker
+                  dockerStrategy: { dockerfilePath: Dockerfile }
+                output:
+                  to: { kind: ImageStreamTag, name: "aurora-{{ item }}:latest" }
+          loop: [frontend, catalog, orders, loadgen]
+          register: fresh_builds
+
+        - name: Wait for fresh builds to complete (this takes a few minutes)
+          when: rebuild_images | bool
+          kubernetes.core.k8s_info:
+            api_version: build.openshift.io/v1
+            kind: Build
+            namespace: "{{ aurora_namespace }}"
+            name: "{{ item.result.metadata.name }}"
+          loop: "{{ fresh_builds.results }}"
+          loop_control:
+            label: "{{ item.result.metadata.name }}"
+          register: build_state
+          until: build_state.resources | length > 0 and build_state.resources[0].status.phase in ['Complete', 'Failed', 'Error', 'Cancelled']
+          retries: 80
+          delay: 15
+          failed_when: build_state.resources[0].status.phase != 'Complete'
+
+        - name: Wait for images to be available (first build takes a few minutes)
+          kubernetes.core.k8s_info:
+            api_version: image.openshift.io/v1
+            kind: ImageStreamTag
+            namespace: "{{ aurora_namespace }}"
+            name: "aurora-{{ item }}:latest"
+          loop: [frontend, catalog, orders, loadgen]
+          register: istag
+          until: istag.resources | length > 0
+          retries: 80
+          delay: 15
+
+    # ------------------------------------------------------------- workloads
+    - name: Deploy PostgreSQL and Redis
+      kubernetes.core.k8s:
+        state: present
+        template: templates/datastores.yml.j2
+
+    - name: Wait for data stores
+      kubernetes.core.k8s_info:
+        kind: Deployment
+        namespace: "{{ aurora_namespace }}"
+        name: "{{ item }}"
+        wait: true
+        wait_condition: { type: Available, status: "True" }
+        wait_timeout: 300
+      loop: [postgres, redis]
+
+    - name: Deploy application services
+      kubernetes.core.k8s:
+        state: present
+        template: templates/app.yml.j2
+
+    - name: Roll out freshly built images
+      when: rebuild_images | bool
+      kubernetes.core.k8s:
+        state: patched
+        kind: Deployment
+        namespace: "{{ aurora_namespace }}"
+        name: "{{ item }}"
+        definition:
+          spec:
+            template:
+              metadata:
+                annotations:
+                  kubectl.kubernetes.io/restartedAt: "{{ lookup('pipe', 'date -u +%Y-%m-%dT%H:%M:%SZ') }}"
+      loop: [frontend, catalog, orders, loadgen]
+
+    - name: Wait for application services
+      kubernetes.core.k8s_info:
+        kind: Deployment
+        namespace: "{{ aurora_namespace }}"
+        name: "{{ item }}"
+        wait: true
+        wait_condition: { type: Available, status: "True" }
+        wait_timeout: 300
+      loop: [catalog, orders, frontend]
+
+    - name: Read route
+      kubernetes.core.k8s_info:
+        api_version: route.openshift.io/v1
+        kind: Route
+        namespace: "{{ aurora_namespace }}"
+        name: aurora
+      register: route
+
+    - name: Aurora is ready
+      ansible.builtin.debug:
+        msg:
+          - "Shop:        https://{{ route.resources[0].spec.host }}/"
+          - "Ops Console: https://{{ route.resources[0].spec.host }}/#ops"

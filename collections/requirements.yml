@@ -1,0 +1,5 @@
+---
+# Installed automatically by AAP when the project syncs.
+collections:
+  - name: kubernetes.core
+    version: ">=3.0.0"

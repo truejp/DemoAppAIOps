@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Aurora Coffee Co.</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>☕</text></svg>">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/styles.css">
+  <!--INSTANA_EUM-->
+</head>
+<body>
+  <div class="aurora" aria-hidden="true"><span></span><span></span><span></span></div>
+
+  <header class="topbar">
+    <a class="brand" href="#shop" data-view="shop">
+      <span class="brand-mark">☕</span>
+      <span><strong>Aurora</strong> Coffee Co.</span>
+    </a>
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-view="shop" role="tab">Shop</button>
+      <button class="tab" data-view="ops" role="tab">Ops Console</button>
+    </nav>
+    <div class="topbar-right">
+      <span id="health-pill" class="pill pill-unknown"><i></i><span>Checking systems…</span></span>
+      <button id="cart-button" class="icon-btn" aria-label="Open cart">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 6h15l-1.5 9h-12z"/><path d="M6 6 5 3H2"/><circle cx="9" cy="20" r="1.5"/><circle cx="18" cy="20" r="1.5"/></svg>
+        <span id="cart-count" class="badge" hidden>0</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- ============================================================ SHOP -->
+  <main id="view-shop" class="view active">
+    <section class="hero">
+      <div>
+        <p class="eyebrow">Small-batch · Traced end-to-end</p>
+        <h1>Coffee that's roasted<br><span class="grad">with observability.</span></h1>
+        <p class="lead">Every click on this page travels through three services, a PostgreSQL database and a Redis queue — and shows up as a trace in Instana.</p>
+      </div>
+      <div class="hero-card glass">
+        <div class="topo">
+          <div class="flow-node" style="grid-area:b">🌐<small>browser</small></div>
+          <i class="wire" style="grid-area:w1"></i>
+          <div class="flow-node" style="grid-area:f">⚡<small>frontend</small></div>
+          <svg class="fork" style="grid-area:fk" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+            <path d="M0 50 H40 M40 25 V75 M40 25 H100 M40 75 H100" vector-effect="non-scaling-stroke"/>
+          </svg>
+          <div class="flow-node" style="grid-area:c">📦<small>catalog</small></div>
+          <i class="wire" style="grid-area:w2"></i>
+          <div class="flow-node" style="grid-area:p">🐘<small>postgres</small></div>
+          <div class="flow-node" style="grid-area:o">🧾<small>orders</small></div>
+          <i class="wire" style="grid-area:w3"></i>
+          <div class="flow-node" style="grid-area:r">🟥<small>redis</small></div>
+        </div>
+        <p class="topo-caption">Every request → one distributed trace in Instana</p>
+      </div>
+    </section>
+
+    <section class="toolbar">
+      <div class="search glass">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <input id="search" type="search" placeholder="Search origins, flavours…" autocomplete="off">
+      </div>
+      <div class="chips" id="roast-filter">
+        <button class="chip active" data-roast="">All</button>
+        <button class="chip" data-roast="Light">Light</button>
+        <button class="chip" data-roast="Medium">Medium</button>
+        <button class="chip" data-roast="Dark">Dark</button>
+      </div>
+    </section>
+
+    <section id="products" class="grid" aria-live="polite"></section>
+
+    <section class="recs">
+      <h2>Roaster's picks <small>refreshed on every visit</small></h2>
+      <div id="recommendations" class="recs-row"></div>
+    </section>
+  </main>
+
+  <!-- ============================================================ OPS -->
+  <main id="view-ops" class="view">
+    <section class="ops-head">
+      <div>
+        <p class="eyebrow">AIOps · Zero-touch operations</p>
+        <h1>Ops Console</h1>
+        <p class="muted" id="ops-sub">Live state of the Aurora services and their pods.</p>
+      </div>
+      <div class="ops-actions">
+        <label class="switch"><input type="checkbox" id="browser-traffic"><span></span>Browser traffic</label>
+      </div>
+    </section>
+
+    <section class="kpis">
+      <div class="kpi glass"><span>Orders</span><strong id="kpi-orders">–</strong></div>
+      <div class="kpi glass"><span>Revenue</span><strong id="kpi-revenue">–</strong></div>
+      <div class="kpi glass"><span>Fulfilled</span><strong id="kpi-fulfilled">–</strong></div>
+      <div class="kpi glass"><span>Queue</span><strong id="kpi-pending">–</strong></div>
+    </section>
+
+    <section id="services" class="services"></section>
+
+    <div class="ops-grid">
+      <section class="glass panel">
+        <h2>Pods <small id="pods-ns"></small></h2>
+        <div class="table-wrap">
+          <table class="pods">
+            <thead><tr><th>Pod</th><th>State</th><th>Restarts</th><th>Last termination</th><th>Limits</th></tr></thead>
+            <tbody id="pods-body"><tr><td colspan="5" class="muted">Waiting for data…</td></tr></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="glass panel">
+        <h2>Incident timeline</h2>
+        <ol id="timeline" class="timeline"><li class="muted">No events yet — everything is calm.</li></ol>
+      </section>
+
+      <section class="glass panel chaos">
+        <h2>Chaos lab <small>application-level faults</small></h2>
+        <div class="chaos-row">
+          <label>Catalog DB latency <output id="lat-out">0 ms</output></label>
+          <input type="range" id="catalog-latency" min="0" max="3000" step="100" value="0">
+        </div>
+        <div class="chaos-row">
+          <label>Orders error rate <output id="err-out">0 %</output></label>
+          <input type="range" id="orders-errors" min="0" max="100" step="5" value="0">
+        </div>
+        <div class="chaos-row inline">
+          <label class="switch"><input type="checkbox" id="catalog-leak"><span></span>Catalog memory leak</label>
+          <button id="chaos-reset" class="btn ghost">Reset all</button>
+        </div>
+        <p class="hint">Infrastructure faults (resource limits) are injected with the <code>inject_failure.yml</code> playbook or <code>oc set resources</code>, and remediated by AAP.</p>
+      </section>
+
+      <section class="glass panel">
+        <h2>Recent orders</h2>
+        <div class="table-wrap">
+          <table class="orders">
+            <thead><tr><th>Order</th><th>Customer</th><th>Items</th><th>Total</th><th>Status</th></tr></thead>
+            <tbody id="orders-body"><tr><td colspan="5" class="muted">No orders yet.</td></tr></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <!-- ============================================================ CART -->
+  <div id="scrim" class="scrim" hidden></div>
+  <aside id="cart" class="cart glass" aria-hidden="true">
+    <header>
+      <h2>Your bag</h2>
+      <button class="icon-btn" id="cart-close" aria-label="Close cart">✕</button>
+    </header>
+    <ul id="cart-items" class="cart-items"></ul>
+    <footer>
+      <label class="field"><span>Name on order</span><input id="customer" placeholder="Ada Lovelace" maxlength="40"></label>
+      <div class="total"><span>Total</span><strong id="cart-total">€0.00</strong></div>
+      <button id="checkout" class="btn primary" disabled>Checkout</button>
+    </footer>
+  </aside>
+
+  <div id="toasts" class="toasts" aria-live="assertive"></div>
+
+  <footer class="foot">
+    Instrumented for <strong>IBM Instana</strong> · Operated by <strong>Ansible Automation Platform</strong> on <strong>OpenShift</strong>
+    <span id="foot-version"></span>
+  </footer>
+
+  <script src="/app.js"></script>
+</body>
+</html>

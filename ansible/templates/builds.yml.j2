@@ -1,0 +1,39 @@
+{% for svc in ['frontend', 'catalog', 'orders', 'loadgen'] %}
+---
+apiVersion: image.openshift.io/v1
+kind: ImageStream
+metadata:
+  name: aurora-{{ svc }}
+  namespace: {{ aurora_namespace }}
+  labels:
+    app.kubernetes.io/part-of: {{ aurora_part_of }}
+    app.kubernetes.io/name: {{ svc }}
+---
+apiVersion: build.openshift.io/v1
+kind: BuildConfig
+metadata:
+  name: aurora-{{ svc }}
+  namespace: {{ aurora_namespace }}
+  labels:
+    app.kubernetes.io/part-of: {{ aurora_part_of }}
+    app.kubernetes.io/name: {{ svc }}
+spec:
+  source:
+    type: Git
+    git:
+      uri: {{ git_repo_url }}
+      ref: {{ git_ref }}
+    contextDir: services/{{ svc }}
+  strategy:
+    type: Docker
+    dockerStrategy:
+      dockerfilePath: Dockerfile
+  output:
+    to:
+      kind: ImageStreamTag
+      name: aurora-{{ svc }}:latest
+  resources:
+    limits: { cpu: "1", memory: 1Gi }
+  triggers:
+    - type: ConfigChange
+{% endfor %}
