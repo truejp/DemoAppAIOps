@@ -252,4 +252,7 @@ schedule('fulfillment-worker', FULFILLMENT_INTERVAL_MS, fulfillBatch);
 schedule('restock-job', RESTOCK_INTERVAL_MS, () => catalog.post('/api/restock'));
 schedule('chaos-sync', 5000, loadChaos);
 
+// Exit promptly on SIGTERM (as PID 1, Node would otherwise ignore it until the grace period ends).
+for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => process.exit(0));
+
 app.listen(PORT, () => log('info', `Orders ${VERSION} listening on :${PORT}`));

@@ -95,6 +95,7 @@ spec:
         {{ labels('frontend', 'nodejs') | indent(8) }}
     spec:
       serviceAccountName: aurora-frontend
+      enableServiceLinks: false   # avoid injected *_PORT=tcp://... env vars clashing with app config
       containers:
         - name: frontend
           image: {{ image('frontend') }}
@@ -131,6 +132,7 @@ spec:
       labels:
         {{ labels('catalog', 'python') | indent(8) }}
     spec:
+      enableServiceLinks: false
       containers:
         - name: catalog
           image: {{ image('catalog') }}
@@ -167,6 +169,7 @@ spec:
       labels:
         {{ labels('orders', 'nodejs') | indent(8) }}
     spec:
+      enableServiceLinks: false
       containers:
         - name: orders
           image: {{ image('orders') }}
@@ -200,6 +203,7 @@ spec:
       labels:
         {{ labels('loadgen', 'nodejs') | indent(8) }}
     spec:
+      enableServiceLinks: false
       containers:
         - name: loadgen
           image: {{ image('loadgen') }}

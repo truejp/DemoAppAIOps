@@ -22,7 +22,9 @@ if os.getenv("INSTANA_ENABLED", "true").lower() == "true":
 import json
 import logging
 import random
+import signal
 import socket
+import sys
 import threading
 import time
 
@@ -190,7 +192,6 @@ def rss_bytes():
     except OSError:
         pass
     import resource
-    import sys
 
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return peak if sys.platform == "darwin" else peak * 1024
@@ -316,6 +317,8 @@ def set_chaos():
 
 
 if __name__ == "__main__":
+    # As PID 1, Python ignores SIGTERM unless a handler is installed.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     warm_cache()
     threading.Thread(target=init_db, daemon=True).start()
     threading.Thread(target=leak_worker, daemon=True).start()

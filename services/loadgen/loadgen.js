@@ -57,6 +57,9 @@ async function session(id) {
   }
 }
 
+// Exit promptly on SIGTERM (as PID 1, Node would otherwise ignore it until the grace period ends).
+for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => process.exit(0));
+
 console.log(`Load generator: ${USERS} virtual users against ${TARGET}`);
 for (let i = 1; i <= USERS; i++) setTimeout(() => session(i), i * 700);
 setInterval(() => {

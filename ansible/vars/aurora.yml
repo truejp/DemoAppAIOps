@@ -11,8 +11,12 @@ aurora_version: "1.0.0"
 # build_images: false -> pull pre-built images from {{ image_registry }}/aurora-<service>:{{ image_tag }}
 build_images: true
 rebuild_images: false              # start fresh builds even if images already exist
+# build_source: git   -> OpenShift clones git_repo_url (private repo: set git_source_secret)
+# build_source: local -> upload the local checkout via `oc start-build --from-dir` (needs `oc`, not for AAP)
+build_source: git
 git_repo_url: https://github.com/truejp/DemoAppAIOps.git
 git_ref: main
+git_source_secret: ""              # e.g. a basic-auth secret with a GitHub token (see README)
 image_registry: quay.io/CHANGE_ME
 image_tag: latest
 

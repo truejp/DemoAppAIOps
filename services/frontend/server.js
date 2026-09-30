@@ -210,4 +210,7 @@ app.get('/api/status', async (_req, res) => {
 
 app.get('*', sendIndex);
 
+// Exit promptly on SIGTERM (as PID 1, Node would otherwise ignore it until the grace period ends).
+for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => process.exit(0));
+
 app.listen(PORT, () => log('info', `Frontend ${VERSION} listening on :${PORT} → ${JSON.stringify(SERVICES)}`));

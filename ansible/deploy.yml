@@ -52,8 +52,17 @@
             state: present
             template: templates/builds.yml.j2
 
+        - name: Upload local sources and build (build_source=local)
+          when: build_source == 'local'
+          ansible.builtin.command:
+            cmd: >-
+              oc start-build aurora-{{ item }} -n {{ aurora_namespace }}
+              --from-dir={{ playbook_dir }}/../services/{{ item }} --follow --wait
+          loop: [frontend, catalog, orders, loadgen]
+          changed_when: true
+
         - name: Start fresh builds
-          when: rebuild_images | bool
+          when: rebuild_images | bool and build_source != 'local'
           kubernetes.core.k8s:
             state: present
             definition:
@@ -82,7 +91,7 @@
           register: fresh_builds
 
         - name: Wait for fresh builds to complete (this takes a few minutes)
-          when: rebuild_images | bool
+          when: rebuild_images | bool and build_source != 'local'
           kubernetes.core.k8s_info:
             api_version: build.openshift.io/v1
             kind: Build
@@ -131,7 +140,7 @@
         template: templates/app.yml.j2
 
     - name: Roll out freshly built images
-      when: rebuild_images | bool
+      when: rebuild_images | bool or build_source == 'local'
       kubernetes.core.k8s:
         state: patched
         kind: Deployment

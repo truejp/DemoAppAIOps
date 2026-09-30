@@ -19,11 +19,19 @@ metadata:
     app.kubernetes.io/name: {{ svc }}
 spec:
   source:
+{% if build_source == 'local' %}
+    type: Binary          # fed by `oc start-build --from-dir` from the local checkout
+{% else %}
     type: Git
     git:
       uri: {{ git_repo_url }}
       ref: {{ git_ref }}
     contextDir: services/{{ svc }}
+{% if git_source_secret %}
+    sourceSecret:
+      name: {{ git_source_secret }}
+{% endif %}
+{% endif %}
   strategy:
     type: Docker
     dockerStrategy:
@@ -34,6 +42,8 @@ spec:
       name: aurora-{{ svc }}:latest
   resources:
     limits: { cpu: "1", memory: 1Gi }
+{% if build_source != 'local' %}
   triggers:
     - type: ConfigChange
+{% endif %}
 {% endfor %}
