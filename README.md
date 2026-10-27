@@ -176,17 +176,17 @@ curl -X POST http://<eda-endpoint>/ -H 'Content-Type: application/json' \
    oc -n aurora-aiops set resources deployment/catalog --limits=memory=64Mi --requests=memory=32Mi
    ```
    Or launch **Aurora - Inject Failure** (`failure_type=oom`). You'll see:
-   - The timeline shows *limits changed 500m/320Mi → 500m/64Mi* and a red **resource drift** badge.
+   - The timeline shows *limits changed 500m/500Mi → 500m/64Mi* and a red **resource drift** badge.
    - The catalog pod is **OOMKilled**, then goes into **CrashLoopBackOff**, and the catalog card turns **DOWN**.
    - The shop shows "The catalog is taking a break" and checkouts fail.
 4. **Instana detects** the issue (crash loop, OOM, erroneous calls on the frontend)
    and fires the webhook.
 5. **EDA → AAP**: the `Aurora - Remediate` job starts on its own. The job output shows:
-   - **Diagnose:** `catalog: action=restore_baseline drift=True crashloop=True oom_recent=True limits {"memory":"64Mi"} vs baseline {"memory":"320Mi"}`
+   - **Diagnose:** `catalog: action=restore_baseline drift=True crashloop=True oom_recent=True limits {"memory":"64Mi"} vs baseline {"memory":"500Mi"}`
    - **Remediate:** a JSON patch restores the baseline resources from the deployment annotation.
    - **Verify:** the playbook waits for the rollout, then checks `/api/status` until every service is UP.
    - **Report:** it posts a release marker to Instana (if configured).
-6. **Recovered.** The timeline shows *limits changed → 500m/320Mi*, *pod ready* and *catalog is now UP*.
+6. **Recovered.** The timeline shows *limits changed → 500m/500Mi*, *pod ready* and *catalog is now UP*.
    In Instana the issue closes, and the release marker lines up with the recovery.
 
 Other scenarios (Inject Failure survey or Chaos lab):
@@ -207,7 +207,7 @@ Other scenarios (Inject Failure survey or Chaos lab):
 ```yaml
 metadata:
   annotations:
-    aiops.demo/baseline-resources: '{"requests": {"cpu": "50m", "memory": "192Mi"}, "limits": {"cpu": "500m", "memory": "320Mi"}}'
+    aiops.demo/baseline-resources: '{"requests": {"cpu": "50m", "memory": "192Mi"}, "limits": {"cpu": "500m", "memory": "500Mi"}}'
 ```
 
 Remediation compares the live container resources to this annotation. It doesn't

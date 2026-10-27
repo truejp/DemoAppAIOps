@@ -44,7 +44,7 @@ baseline_resources:
     limits: { cpu: 500m, memory: 256Mi }
   catalog:
     requests: { cpu: 50m, memory: 192Mi }
-    limits: { cpu: 500m, memory: 320Mi }
+    limits: { cpu: 500m, memory: 500Mi }
   orders:
     requests: { cpu: 50m, memory: 128Mi }
     limits: { cpu: 500m, memory: 256Mi }
