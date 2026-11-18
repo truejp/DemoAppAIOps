@@ -1,0 +1,23 @@
+# Rendered by aurora-ctl from /opt/aurora/quadlet — edit the template or resources.conf, not this file.
+[Unit]
+Description=Aurora Redis
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Container]
+ContainerName=redis
+Image=localhost/aurora-redis:@IMAGE_TAG@
+Network=aurora.network
+Volume=aurora-redisdata.volume:/var/lib/redis/data:Z
+EnvironmentFile=/etc/aurora/env/redis.env
+PodmanArgs=--hostname=redis --memory=@REDIS_MEMORY_MB@m --memory-swap=@REDIS_MEMORY_MB@m --cpus=@REDIS_CPUS@
+Label=app.kubernetes.io/part-of=aurora
+Label=app.kubernetes.io/name=redis
+
+[Service]
+Restart=always
+RestartSec=5
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

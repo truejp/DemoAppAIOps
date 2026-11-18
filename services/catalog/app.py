@@ -10,6 +10,9 @@ Demo levers:
   * chaos settings   - latency (pg_sleep inside the DB) and a memory leak.
                        Persisted in PostgreSQL so they survive restarts, just
                        like a bad feature flag would.
+  * training faults  - recs_exception (unhandled KeyError + traceback),
+                       n_plus_one (one query per product) and pool_leak
+                       (connections never returned -> pool exhausted).
 """
 import os
 
@@ -69,11 +72,21 @@ PRODUCTS = [
 ]
 
 app = Flask(__name__)
-db_pool = None
+db_pool = None     # business traffic
+admin_pool = None  # health checks + chaos settings, so a pool leak never blocks remediation
 db_ready = threading.Event()
 
-chaos = {"latency_ms": 0, "memory_leak": False}
+CHAOS_DEFAULTS = {
+    "latency_ms": 0,
+    "memory_leak": False,
+    "recs_exception": False,
+    "n_plus_one": False,
+    "pool_leak": False,
+}
+chaos = dict(CHAOS_DEFAULTS)
 _leak = []
+_leaked_conns = []
+_leaked_lock = threading.Lock()
 _image_cache = None
 
 
@@ -92,12 +105,13 @@ def warm_cache():
 
 
 def init_db():
-    global db_pool
+    global db_pool, admin_pool
     delay = 1
     while True:
         try:
             db_pool = pool.ThreadedConnectionPool(1, 12, **DB)
-            with db() as cur:
+            admin_pool = pool.ThreadedConnectionPool(1, 2, **DB)
+            with db(admin=True) as cur:
                 cur.execute(
                     """
                     CREATE TABLE IF NOT EXISTS products (
@@ -126,10 +140,19 @@ def init_db():
 
 
 class db:
-    """Context manager yielding a dict cursor from the pool, committing on exit."""
+    """Context manager yielding a dict cursor from the pool, committing on exit.
+
+    With the pool_leak fault on, business connections are "forgotten" instead
+    of returned, exactly like a missing finally/close in real code. After 12
+    requests psycopg2 raises PoolError("connection pool exhausted").
+    """
+
+    def __init__(self, admin=False):
+        self.pool = admin_pool if admin else db_pool
+        self.may_leak = not admin
 
     def __enter__(self):
-        self.conn = db_pool.getconn()
+        self.conn = self.pool.getconn()
         self.cur = self.conn.cursor(cursor_factory=RealDictCursor)
         return self.cur
 
@@ -141,19 +164,39 @@ class db:
                 self.conn.commit()
         finally:
             self.cur.close()
-            db_pool.putconn(self.conn)
+            if self.may_leak and chaos["pool_leak"]:
+                with _leaked_lock:
+                    _leaked_conns.append(self.conn)
+                    n = len(_leaked_conns)
+                log.warning("DB connection not returned to pool (%d/12 in use by leaked handles)", n)
+            else:
+                self.pool.putconn(self.conn)
+
+
+def release_leaked_connections():
+    with _leaked_lock:
+        conns, _leaked_conns[:] = list(_leaked_conns), []
+    for conn in conns:
+        try:
+            db_pool.putconn(conn)
+        except Exception as exc:  # pragma: no cover
+            log.warning("Could not return leaked connection: %s", exc)
+    if conns:
+        log.info("Returned %d leaked DB connections to the pool", len(conns))
 
 
 def load_chaos():
-    with db() as cur:
+    with db(admin=True) as cur:
         cur.execute("SELECT value FROM settings WHERE key = 'chaos'")
         row = cur.fetchone()
     if row:
         chaos.update(json.loads(row["value"]))
+    if not chaos["pool_leak"] and _leaked_conns:
+        release_leaked_connections()
 
 
 def save_chaos():
-    with db() as cur:
+    with db(admin=True) as cur:
         cur.execute(
             "INSERT INTO settings (key, value) VALUES ('chaos', %s)"
             " ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
@@ -214,7 +257,7 @@ def readyz():
     if not db_ready.is_set():
         return jsonify(status="starting"), 503
     try:
-        with db() as cur:
+        with db(admin=True) as cur:
             cur.execute("SELECT 1")
         return jsonify(status="ready")
     except Exception as exc:
@@ -233,6 +276,7 @@ def info():
         memory={"rss_bytes": rss_bytes(), "limit_bytes": int(os.getenv("MEMORY_LIMIT_BYTES", "0") or 0)},
         cache_mb=CACHE_WARMUP_MB,
         leaked_mb=len(_leak) * LEAK_MB_PER_SEC,
+        leaked_db_connections=len(_leaked_conns),
         chaos=chaos,
     )
 
@@ -242,6 +286,20 @@ def list_products():
     search = request.args.get("search", "").strip()
     with db() as cur:
         inject_latency(cur)
+        if chaos["n_plus_one"] and not search:
+            # Classic ORM anti-pattern: fetch the ids, then one round trip per row.
+            # Each query is slow-ish (an unindexed join in real life), so the trace
+            # shows 13 DB exit spans instead of one.
+            cur.execute("SELECT id FROM products ORDER BY id")
+            ids = [r["id"] for r in cur.fetchall()]
+            rows = []
+            for pid in ids:
+                cur.execute("SELECT *, (SELECT 1 FROM pg_sleep(0.03)) AS _lookup FROM products WHERE id = %s", (pid,))
+                row = cur.fetchone()
+                row.pop("_lookup", None)
+                rows.append(row)
+            log.warning("Product list built with %d queries (n_plus_one enabled)", len(ids) + 1)
+            return jsonify(rows)
         if search:
             like = f"%{search}%"
             cur.execute(
@@ -268,7 +326,20 @@ def get_product(pid):
 def recommendations():
     with db() as cur:
         cur.execute("SELECT * FROM products WHERE stock > 0 ORDER BY random() LIMIT 3")
-        return jsonify(cur.fetchall())
+        rows = cur.fetchall()
+    if chaos["recs_exception"]:
+        return jsonify(personalised_ranking(rows))
+    return jsonify(rows)
+
+
+def personalised_ranking(rows):
+    """'New' ranking algorithm: assumes every product has a rating. Most don't."""
+    ratings = {"PAN-GEI": 4.9, "ETH-YIR": 4.7, "KEN-NYE": 4.6}  # only partially migrated
+    scored = []
+    for row in rows:
+        # Deliberate bug -> KeyError with a full Python traceback in the logs.
+        scored.append((ratings[row["sku"]] * row["stock"], row))
+    return [r for _, r in sorted(scored, key=lambda t: t[0], reverse=True)]
 
 
 @app.post("/api/products/<int:pid>/reserve")
@@ -309,11 +380,26 @@ def set_chaos():
     body = request.get_json(silent=True) or {}
     if "latency_ms" in body:
         chaos["latency_ms"] = max(0, min(int(body["latency_ms"]), 10000))
-    if "memory_leak" in body:
-        chaos["memory_leak"] = bool(body["memory_leak"])
+    for flag in ("memory_leak", "recs_exception", "n_plus_one", "pool_leak"):
+        if flag in body:
+            chaos[flag] = bool(body[flag])
     save_chaos()
+    if not chaos["pool_leak"]:
+        release_leaked_connections()
     log.warning("Chaos settings changed: %s", chaos)
     return jsonify(chaos)
+
+
+@app.errorhandler(Exception)
+def unhandled(exc):
+    """Log every unexpected exception with its traceback (Instana links it to the trace)."""
+    from werkzeug.exceptions import HTTPException
+
+    if isinstance(exc, HTTPException):
+        return jsonify(error=exc.description), exc.code
+    log.exception("Unhandled %s on %s %s: %s", type(exc).__name__, request.method, request.path, exc)
+    status = 503 if isinstance(exc, pool.PoolError) else 500
+    return jsonify(error=f"{type(exc).__name__}: {exc}"), status
 
 
 if __name__ == "__main__":

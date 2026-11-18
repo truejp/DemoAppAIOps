@@ -1,0 +1,5 @@
+[Unit]
+Description=Aurora Redis data
+
+[Volume]
+Label=app.kubernetes.io/part-of=aurora

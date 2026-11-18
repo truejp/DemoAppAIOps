@@ -16,6 +16,7 @@
     history: {},     // service -> [latency]
     last: null,      // previous /api/status snapshot (for transition events)
     trafficTimer: null,
+    chaos: null,     // last /api/chaos snapshot (drives the scenario toggles)
   };
 
   async function api(path, opts = {}) {
@@ -337,7 +338,10 @@
         return `<tr><td class="mono">${esc(o.id)}</td><td>${esc(o.customer)}</td><td>${o.lines.map((l) => esc(l.emoji)).join(' ')}</td><td>${eur(o.total_cents)}</td><td><span class="tag ${cls}">${esc(o.status)}</span></td></tr>`;
       }).join('') || '<tr><td colspan="5" class="muted">No orders yet.</td></tr>';
     }
-    if (chaos.status === 'fulfilled' && !chaosDirty) syncChaosControls(chaos.value);
+    if (chaos.status === 'fulfilled') {
+      syncScenarios(chaos.value);
+      if (!chaosDirty) syncChaosControls(chaos.value);
+    }
   }
 
   // ------------------------------------------------------------------ chaos lab
@@ -376,6 +380,129 @@
     refreshOps();
   };
 
+  // ------------------------------------------------------------------ training scenarios
+  // Each scenario targets one golden signal and shows which MELT pillar tells the story.
+  const SCENARIOS = [
+    {
+      id: 'recs-exception', title: 'Recommendation bug', service: 'catalog', signals: ['errors'], melt: 'LT',
+      what: 'A half-migrated ranking algorithm raises an unhandled <code>KeyError</code> on <code>/api/recommendations</code>.',
+      look: 'Erroneous calls on catalog → open a trace and check the Python exception and the ERROR log with its traceback.',
+      active: (c) => c.catalog?.recs_exception,
+      set: (on) => setChaos('catalog', { recs_exception: on }, `recommendation bug ${on ? 'ON' : 'OFF'}`),
+    },
+    {
+      id: 'n-plus-one', title: 'N+1 queries', service: 'catalog', signals: ['latency'], melt: 'MT',
+      what: 'The product list runs one query per product (13 instead of 1), each one slow.',
+      look: 'Product-list latency goes up and PostgreSQL calls go up ×13. The trace shows a staircase of DB exit spans.',
+      active: (c) => c.catalog?.n_plus_one,
+      set: (on) => setChaos('catalog', { n_plus_one: on }, `N+1 queries ${on ? 'ON' : 'OFF'}`),
+    },
+    {
+      id: 'pool-leak', title: 'DB connection leak', service: 'catalog', signals: ['saturation', 'errors'], melt: 'LM',
+      what: 'Connections are never returned to the pool. After 12 requests: <code>PoolError: connection pool exhausted</code>.',
+      look: 'WARN logs count up the leak, then ERRORs and 503s spread to orders and checkout. Root cause: catalog, not the DB.',
+      active: (c) => c.catalog?.pool_leak,
+      set: (on) => setChaos('catalog', { pool_leak: on }, `DB connection leak ${on ? 'ON' : 'OFF'}`),
+    },
+    {
+      id: 'cpu-hog', title: 'Event-loop hog', service: 'orders', signals: ['saturation', 'latency'], melt: 'M',
+      what: 'Synchronous "fraud scoring" burns CPU on the Node.js event loop (~70% of a core).',
+      look: 'Container CPU near its 500m limit (throttling), event-loop lag in the Node.js dashboard, every orders endpoint slower.',
+      active: (c) => c.orders?.cpu_hog,
+      set: (on) => setChaos('orders', { cpu_hog: on }, `event-loop hog ${on ? 'ON' : 'OFF'}`),
+    },
+    {
+      id: 'fulfillment', title: 'Silent job failure', service: 'orders', signals: ['errors'], melt: 'LT',
+      what: 'The background fulfillment worker fails every batch. The shop looks healthy, but nothing ships.',
+      look: 'No user-facing errors. Look at the <i>fulfillment-worker</i> traces, their ERROR logs and the growing queue KPI.',
+      active: (c) => c.orders?.fulfillment_failure,
+      set: (on) => setChaos('orders', { fulfillment_failure: on }, `fulfillment failure ${on ? 'ON' : 'OFF'}`),
+    },
+    {
+      id: 'traffic-spike', title: 'Traffic spike', service: 'frontend', signals: ['traffic'], melt: 'M',
+      what: '~40 req/s against the shop API for 90 s, on top of the normal load.',
+      look: 'Call rate jumps on frontend and catalog. Check whether latency and errors follow, and how saturation reacts.',
+      active: (c) => c.frontend?.traffic_spike_s > 0,
+      status: (c) => (c.frontend?.traffic_spike_s > 0 ? `${c.frontend.traffic_spike_s}s left` : ''),
+      set: async (on) => {
+        await api('/api/scenarios/traffic-spike', { method: 'POST', body: on ? { seconds: 90, rps: 40 } : { stop: true } });
+        addEvent(`🧪 Scenario: traffic spike ${on ? 'started (40 req/s, 90 s)' : 'stopped'}`, 'warn');
+      },
+    },
+    {
+      id: 'crash', title: 'Process crash', service: 'orders', signals: ['errors'], melt: 'EL', oneShot: 'Crash now',
+      what: 'An uncaught <code>TypeError</code> kills the Node.js process. Kubernetes restarts the container.',
+      look: 'Kubernetes event and restart count, FATAL log plus stack trace, a short gap in orders metrics and failed checkouts.',
+      set: async () => {
+        await api('/api/scenarios/crash-orders', { method: 'POST' });
+        addEvent('💥 Scenario: <b>orders</b> process crash triggered', 'bad');
+      },
+    },
+    {
+      id: 'js-error', title: 'Browser JS error', service: 'browser', signals: ['errors'], melt: 'LT', oneShot: 'Throw error',
+      what: 'This page throws an uncaught <code>TypeError</code> and requests a product that does not exist (404).',
+      look: 'Website monitoring (EUM): JavaScript errors with stack, the failed HTTP request, and the backend trace it links to.',
+      set: async () => {
+        addEvent('🧪 Scenario: browser JavaScript error thrown', 'warn');
+        api('/api/products/999999').catch(() => null);
+        setTimeout(() => {
+          const prefs = window.__auroraUserPrefs; // never initialised: deliberate bug
+          prefs.theme.toUpperCase();
+        }, 0);
+      },
+    },
+  ];
+  const SIGNAL_LABEL = { latency: 'Latency', traffic: 'Traffic', errors: 'Errors', saturation: 'Saturation' };
+
+  function renderScenarios() {
+    $('#scenarios').innerHTML = SCENARIOS.map((s) => `
+      <article class="scn" data-scn="${s.id}">
+        <header>
+          <h3>${esc(s.title)} <span class="rt">${esc(s.service)}</span></h3>
+          <span class="melt">${'MELT'.split('').map((l) => `<i class="${s.melt.includes(l) ? 'on' : ''}">${l}</i>`).join('')}</span>
+        </header>
+        <div class="sigs">${s.signals.map((g) => `<span class="sig sig-${g}">${SIGNAL_LABEL[g]}</span>`).join('')}</div>
+        <p>${s.what}</p>
+        <p class="look"><b>In Instana:</b> ${s.look}</p>
+        <footer>
+          <span class="scn-status"></span>
+          <button class="btn ${s.oneShot ? 'ghost' : 'primary'} small" data-scn-btn="${s.id}">${s.oneShot || 'Start'}</button>
+        </footer>
+      </article>`).join('');
+  }
+
+  function syncScenarios(c) {
+    state.chaos = c;
+    for (const s of SCENARIOS) {
+      if (s.oneShot) continue;
+      const on = !!s.active(c);
+      const card = $(`[data-scn="${s.id}"]`);
+      card.classList.toggle('active', on);
+      $('.scn-status', card).textContent = on ? (s.status?.(c) || 'active') : '';
+      const btn = $('button', card);
+      btn.textContent = on ? 'Stop' : 'Start';
+      btn.classList.toggle('primary', !on);
+      btn.classList.toggle('danger', on);
+    }
+  }
+
+  $('#scenarios').addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-scn-btn]');
+    if (!btn) return;
+    const s = SCENARIOS.find((x) => x.id === btn.dataset.scnBtn);
+    const on = s.oneShot ? true : !s.active(state.chaos || {});
+    btn.disabled = true;
+    try {
+      await s.set(on);
+      ineum('reportEvent', 'training-scenario', { meta: { scenario: s.id, enabled: on } });
+    } catch (err) {
+      toast(`${s.title}: ${err.message}`, 'bad');
+    } finally {
+      btn.disabled = false;
+      refreshOps();
+    }
+  });
+
   // ------------------------------------------------------------------ browser traffic (EUM)
   $('#browser-traffic').addEventListener('change', (e) => {
     clearInterval(state.trafficTimer);
@@ -395,6 +522,7 @@
   });
 
   // ------------------------------------------------------------------ boot
+  renderScenarios();
   renderCart();
   loadProducts();
   loadRecommendations();

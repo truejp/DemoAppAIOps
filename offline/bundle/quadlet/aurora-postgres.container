@@ -1,0 +1,26 @@
+# Rendered by aurora-ctl from /opt/aurora/quadlet — edit the template or resources.conf, not this file.
+[Unit]
+Description=Aurora PostgreSQL
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Container]
+ContainerName=postgres
+Image=localhost/aurora-postgres:@IMAGE_TAG@
+Network=aurora.network
+Volume=aurora-pgdata.volume:/var/lib/pgsql/data:Z
+EnvironmentFile=/etc/aurora/env/postgres.env
+PodmanArgs=--hostname=postgres --memory=@POSTGRES_MEMORY_MB@m --memory-swap=@POSTGRES_MEMORY_MB@m --cpus=@POSTGRES_CPUS@
+HealthCmd=/usr/libexec/check-container
+HealthInterval=10s
+HealthStartPeriod=20s
+Label=app.kubernetes.io/part-of=aurora
+Label=app.kubernetes.io/name=postgres
+
+[Service]
+Restart=always
+RestartSec=5
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

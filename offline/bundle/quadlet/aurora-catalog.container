@@ -1,0 +1,32 @@
+# Rendered by aurora-ctl from /opt/aurora/quadlet — edit the template or resources.conf, not this file.
+[Unit]
+Description=Aurora catalog (Python / Flask)
+Wants=aurora-postgres.service
+After=aurora-postgres.service network-online.target
+# Keep restarting forever, like a Kubernetes CrashLoopBackOff.
+StartLimitIntervalSec=0
+
+[Container]
+ContainerName=catalog
+Image=localhost/aurora-catalog:@IMAGE_TAG@
+Network=aurora.network
+EnvironmentFile=/etc/aurora/env/catalog.env
+# Same limits as the OpenShift baseline. Swap = memory -> exceeding it means OOM kill.
+PodmanArgs=--hostname=catalog --memory=@CATALOG_MEMORY_MB@m --memory-swap=@CATALOG_MEMORY_MB@m --cpus=@CATALOG_CPUS@
+# Liveness probe equivalent: an unhealthy container is killed and systemd restarts it.
+HealthCmd=curl -fsS -m 2 http://127.0.0.1:8080/healthz
+HealthInterval=10s
+HealthTimeout=3s
+HealthRetries=3
+HealthStartPeriod=20s
+HealthOnFailure=kill
+Label=app.kubernetes.io/part-of=aurora
+Label=app.kubernetes.io/name=catalog
+
+[Service]
+Restart=always
+RestartSec=5
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

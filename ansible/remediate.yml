@@ -75,11 +75,11 @@
 
     - name: Evaluate chaos flags
       ansible.builtin.set_fact:
+        # Any truthy flag on any service (latency, leaks, error rate, training
+        # scenarios, traffic spike, ...) counts as active chaos.
         chaos_active: >-
-          {{ (chaos_state.json.catalog.latency_ms | default(0)) > 0
-             or (chaos_state.json.catalog.memory_leak | default(false))
-             or (chaos_state.json.orders.error_rate | default(0)) > 0
-             or (chaos_state.json.orders.latency_ms | default(0)) > 0 }}
+          {{ (chaos_state.json | default({})).values() | select | map('dict2items') | flatten
+             | map(attribute='value') | select | list | length > 0 }}
         actionable: "{{ findings | rejectattr('action', 'equalto', 'none') | list }}"
 
     - name: Diagnosis

@@ -1,0 +1,419 @@
+#!/usr/bin/env bash
+# aurora-ctl — operate the Aurora demo on a single VM (Podman + systemd Quadlet).
+#
+# The VM counterpart of the Ansible playbooks:
+#   deploy.yml          -> aurora-ctl apply
+#   inject_failure.yml  -> aurora-ctl inject oom|cpu_starvation|memory_leak [service]
+#   remediate.yml       -> aurora-ctl remediate
+#   teardown.yml        -> aurora-ctl uninstall [--purge]
+#
+# Resource limits live in /etc/aurora/resources.conf and are rendered into the
+# Quadlet units. "Drift" means resources.conf differs from the baseline.
+set -euo pipefail
+
+AURORA_SHARE=${AURORA_SHARE:-/opt/aurora}               # templates, baseline, version (from the bundle)
+AURORA_ETC=${AURORA_ETC:-/etc/aurora}                   # operator config, secrets, rendered env files
+QUADLET_DIR=${QUADLET_DIR:-/etc/containers/systemd}     # where systemd's Quadlet generator looks
+AURORA_DRY_RUN=${AURORA_DRY_RUN:-0}                     # 1 = print system commands instead of running them
+
+SERVICES="postgres redis catalog orders frontend loadgen"   # start order
+PRESET_OOM_MEMORY_MB=64        # same as failure_presets.oom in ansible/vars/aurora.yml
+PRESET_CPU_STARVATION_CPUS=0.01
+
+# ----------------------------------------------------------------------------- helpers
+if [ -t 1 ]; then B=$'\e[1m'; R=$'\e[31m'; G=$'\e[32m'; Y=$'\e[33m'; N=$'\e[0m'; else B=; R=; G=; Y=; N=; fi
+info() { printf '%s\n' "${B}==>${N} $*"; }
+ok()   { printf '%s\n' "${G}✓${N} $*"; }
+warn() { printf '%s\n' "${Y}!${N} $*" >&2; }
+die()  { printf '%s\n' "${R}✗ $*${N}" >&2; exit 1; }
+run()  { if [ "$AURORA_DRY_RUN" = 1 ]; then echo "+ $*"; else "$@"; fi; }
+upper() { printf '%s' "$1" | tr '[:lower:]' '[:upper:]'; }
+unit() { printf 'aurora-%s.service' "$1"; }
+reverse() { local out="" w; for w in "$@"; do out="$w $out"; done; echo $out; }
+
+valid_service() { case " $SERVICES " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+
+need_root() {
+  [ "$AURORA_DRY_RUN" = 1 ] && return 0
+  [ "$(id -u)" -eq 0 ] || die "run as root (sudo aurora-ctl $*)"
+}
+
+load_config() {
+  [ -f "$AURORA_SHARE/VERSION" ] || die "$AURORA_SHARE/VERSION not found — is the bundle installed? (run install.sh)"
+  IMAGE_TAG=$(cat "$AURORA_SHARE/VERSION")
+  # shellcheck disable=SC1091
+  . "$AURORA_SHARE/aurora.conf.default"
+  # shellcheck disable=SC1091
+  [ -f "$AURORA_ETC/aurora.conf" ] && . "$AURORA_ETC/aurora.conf"
+  # shellcheck disable=SC1091
+  [ -f "$AURORA_ETC/secrets.env" ] && . "$AURORA_ETC/secrets.env"
+  if [ ! -f "$AURORA_ETC/resources.conf" ]; then
+    mkdir -p "$AURORA_ETC"
+    cp "$AURORA_SHARE/baseline.conf" "$AURORA_ETC/resources.conf"
+  fi
+  # shellcheck disable=SC1091
+  . "$AURORA_ETC/resources.conf"
+  APP_URL="http://127.0.0.1:${AURORA_PORT}"
+}
+
+# value of KEY in a KEY=value file
+conf_get() { awk -F= -v k="$2" '$1 == k { v = substr($0, length(k) + 2) } END { print v }' "$1"; }
+
+# set KEY=value in resources.conf (adds the key if missing)
+set_resource() {
+  local file="$AURORA_ETC/resources.conf" tmp
+  tmp=$(mktemp)
+  awk -F= -v k="$1" -v v="$2" '
+    $1 == k { print k "=" v; done = 1; next } { print }
+    END { if (!done) print k "=" v }' "$file" > "$tmp"
+  cat "$tmp" > "$file" && rm -f "$tmp"
+}
+
+detect_host_ip() {
+  local ip=""
+  if command -v ip >/dev/null 2>&1; then
+    ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "src") { print $(i + 1); exit } }') || true
+    # Air-gapped VMs often have no default route: take the first global address instead.
+    [ -n "$ip" ] || ip=$(ip -4 -o addr show scope global 2>/dev/null | awk '{ sub(/\/.*/, "", $4); print $4; exit }') || true
+  fi
+  [ -n "$ip" ] || ip=$(hostname -I 2>/dev/null | awk '{ print $1 }') || true
+  printf '%s' "${ip:-127.0.0.1}"
+}
+
+# write stdin to $1 only if the content changed; returns 0 when it changed
+write_if_changed() {
+  local dst=$1 mode=${2:-0644} tmp
+  tmp=$(mktemp)
+  cat > "$tmp"
+  if [ -f "$dst" ] && cmp -s "$tmp" "$dst"; then rm -f "$tmp"; return 1; fi
+  mkdir -p "$(dirname "$dst")"
+  chmod "$mode" "$tmp"
+  mv "$tmp" "$dst"
+  return 0
+}
+
+api() { # api METHOD PATH [JSON] -> body on stdout, fails on HTTP >= 400
+  local method=$1 path=$2 body=${3:-}
+  if [ -n "$body" ]; then
+    curl -fsS -m 10 -X "$method" -H 'Content-Type: application/json' -d "$body" "$APP_URL$path"
+  else
+    curl -fsS -m 10 -X "$method" "$APP_URL$path"
+  fi
+}
+
+# true when a /api/chaos JSON document has any truthy flag (true or a non-zero number)
+chaos_active() { printf '%s' "$1" | tr -d ' \n' | grep -Eq ':(true|[0-9.]*[1-9][0-9.]*)[,}]'; }
+
+# ----------------------------------------------------------------------------- render
+render_unit() { # render_unit SERVICE -> rendered Quadlet .container on stdout
+  local svc=$1 content key value
+  content=$(cat "$AURORA_SHARE/quadlet/aurora-$svc.container")
+  for key in IMAGE_TAG AURORA_PORT; do
+    value=${!key}; content=${content//@$key@/$value}
+  done
+  for s in $SERVICES; do
+    for suffix in MEMORY_MB CPUS; do
+      key="$(upper "$s")_$suffix"; value=${!key:-}
+      [ -n "$value" ] || die "$key missing in resources.conf"
+      content=${content//@$key@/$value}
+    done
+  done
+  printf '%s\n' "$content"
+}
+
+instana_env() { # instana_env SERVICE
+  local svc=$1 mem_key
+  mem_key="$(upper "$svc")_MEMORY_MB"
+  cat <<EOF
+INSTANA_ENABLED=${INSTANA_ENABLED}
+INSTANA_SERVICE_NAME=${svc}
+INSTANA_AGENT_HOST=${AGENT_HOST}
+INSTANA_AGENT_PORT=${INSTANA_AGENT_PORT}
+APP_VERSION=${IMAGE_TAG}
+MEMORY_LIMIT_BYTES=$(( ${!mem_key} * 1048576 ))
+EOF
+}
+
+render_env() { # render_env SERVICE -> container environment on stdout
+  case $1 in
+    postgres) printf 'POSTGRESQL_USER=aurora\nPOSTGRESQL_DATABASE=aurora\nPOSTGRESQL_PASSWORD=%s\n' "$DB_PASSWORD" ;;
+    redis)    printf 'REDIS_PASSWORD=%s\n' "$REDIS_PASSWORD" ;;
+    catalog)
+      instana_env catalog
+      printf 'DB_HOST=postgres\nDB_USER=aurora\nDB_NAME=aurora\nDB_PASSWORD=%s\nCACHE_WARMUP_MB=%s\n' "$DB_PASSWORD" "$CATALOG_CACHE_WARMUP_MB" ;;
+    orders)
+      instana_env orders
+      printf 'CATALOG_URL=http://catalog:8080\nREDIS_HOST=redis\nREDIS_PASSWORD=%s\n' "$REDIS_PASSWORD" ;;
+    frontend)
+      instana_env frontend
+      printf 'CATALOG_URL=http://catalog:8080\nORDERS_URL=http://orders:8080\nAPP_PART_OF=aurora\n'
+      printf 'INSTANA_EUM_KEY=%s\nINSTANA_EUM_URL=%s\n' "$INSTANA_EUM_KEY" "$INSTANA_EUM_URL"
+      [ -z "$INSTANA_EUM_SCRIPT" ] || printf 'INSTANA_EUM_SCRIPT=%s\n' "$INSTANA_EUM_SCRIPT" ;;
+    loadgen)  printf 'TARGET_URL=http://frontend:8080\nUSERS=%s\n' "$LOADGEN_USERS" ;;
+  esac
+}
+
+enabled_services() {
+  local s
+  for s in $SERVICES; do
+    if [ "$s" = loadgen ] && [ "$LOADGEN_ENABLED" != true ]; then continue; fi
+    printf '%s ' "$s"
+  done
+}
+
+# Render everything; sets CHANGED to the services whose unit or env changed.
+render_all() {
+  [ -n "${DB_PASSWORD:-}" ] && [ -n "${REDIS_PASSWORD:-}" ] || die "$AURORA_ETC/secrets.env is missing DB_PASSWORD/REDIS_PASSWORD (re-run install.sh)"
+  if [ "$INSTANA_AGENT_HOST" = auto ]; then AGENT_HOST=$(detect_host_ip); else AGENT_HOST=$INSTANA_AGENT_HOST; fi
+  CHANGED=""
+  local f s
+  for f in aurora.network aurora-pgdata.volume aurora-redisdata.volume; do
+    write_if_changed "$QUADLET_DIR/$f" < "$AURORA_SHARE/quadlet/$f" || true
+  done
+  for s in $(enabled_services); do
+    local changed=0
+    render_unit "$s" | write_if_changed "$QUADLET_DIR/aurora-$s.container" && changed=1
+    render_env "$s" | write_if_changed "$AURORA_ETC/env/$s.env" 0600 && changed=1
+    [ $changed = 1 ] && CHANGED="$CHANGED $s"
+  done
+  chmod 0700 "$AURORA_ETC/env" 2>/dev/null || true
+  if [ "$LOADGEN_ENABLED" != true ] && [ -f "$QUADLET_DIR/aurora-loadgen.container" ]; then
+    run systemctl stop "$(unit loadgen)" || true
+    rm -f "$QUADLET_DIR/aurora-loadgen.container" "$AURORA_ETC/env/loadgen.env"
+    CHANGED="$CHANGED loadgen-removed"
+  fi
+}
+
+open_firewall() {
+  [ "$OPEN_FIREWALL" = yes ] || return 0
+  [ "${AURORA_NO_FIREWALL:-0}" = 1 ] && return 0
+  command -v firewall-cmd >/dev/null 2>&1 || return 0
+  firewall-cmd --state >/dev/null 2>&1 || return 0
+  if ! firewall-cmd --query-port="${AURORA_PORT}/tcp" >/dev/null 2>&1; then
+    run firewall-cmd --quiet --add-port="${AURORA_PORT}/tcp"
+    run firewall-cmd --quiet --permanent --add-port="${AURORA_PORT}/tcp"
+    ok "firewalld: opened ${AURORA_PORT}/tcp"
+  fi
+}
+
+# ----------------------------------------------------------------------------- commands
+cmd_apply() {
+  need_root apply
+  load_config
+  render_all
+  run systemctl daemon-reload
+  open_firewall
+  local s
+  for s in $(enabled_services); do
+    case " $CHANGED " in
+      *" $s "*) info "starting/restarting $(unit "$s") (configuration changed)"; run systemctl restart "$(unit "$s")" ;;
+      *) run systemctl start "$(unit "$s")" ;;
+    esac
+  done
+  ok "applied (agent host ${AGENT_HOST}, changed:${CHANGED:- none})"
+}
+
+cmd_systemctl() { # start|stop|restart [service]
+  need_root "$1"
+  load_config
+  local action=$1 svc=${2:-} list s
+  if [ -n "$svc" ]; then valid_service "$svc" || die "unknown service: $svc"; list=$svc
+  elif [ "$action" = stop ]; then list=$(reverse $(enabled_services))
+  else list=$(enabled_services); fi
+  for s in $list; do run systemctl "$action" "$(unit "$s")"; done
+  ok "$action: $(echo $list)"
+}
+
+restarts_of() { systemctl show -p NRestarts --value "$(unit "$1")" 2>/dev/null || echo "?"; }
+state_of()    { systemctl is-active "$(unit "$1")" 2>/dev/null || true; }
+
+drift_of() { # prints "current vs baseline" when the service drifted
+  local s=$1 mk ck bm bc
+  mk="$(upper "$s")_MEMORY_MB"; ck="$(upper "$s")_CPUS"
+  bm=$(conf_get "$AURORA_SHARE/baseline.conf" "$mk"); bc=$(conf_get "$AURORA_SHARE/baseline.conf" "$ck")
+  if [ "${!mk}" != "$bm" ] || [ "${!ck}" != "$bc" ]; then
+    printf '%sMi/%s CPU vs baseline %sMi/%s CPU' "${!mk}" "${!ck}" "$bm" "$bc"
+  fi
+}
+
+cmd_status() {
+  load_config
+  printf '%s\n' "${B}Aurora $IMAGE_TAG${N} — $APP_URL (Ops Console: /#ops)"
+  printf "%-10s %-12s %-9s %-14s %s\n" SERVICE STATE RESTARTS LIMITS DRIFT
+  local s mk ck d
+  for s in $(enabled_services); do
+    mk="$(upper "$s")_MEMORY_MB"; ck="$(upper "$s")_CPUS"; d=$(drift_of "$s")
+    printf "%-10s %-12s %-9s %-14s %s\n" "$s" "$(state_of "$s")" "$(restarts_of "$s")" "${!mk}Mi/${!ck}" "${d:+${R}⚠ $d${N}}"
+  done
+  local chaos
+  if chaos=$(api GET /api/chaos 2>/dev/null); then
+    if chaos_active "$chaos"; then printf '%s\n' "${Y}Chaos flags ACTIVE:${N} $chaos"; else echo "Chaos flags: none"; fi
+  else
+    warn "frontend API not reachable at $APP_URL"
+  fi
+}
+
+cmd_logs() {
+  local svc=${1:-} follow=""
+  [ -n "$svc" ] || die "usage: aurora-ctl logs <service> [-f]"
+  valid_service "$svc" || die "unknown service: $svc"
+  [ "${2:-}" = -f ] && follow=-f
+  exec journalctl -u "$(unit "$svc")" -n 200 --no-pager $follow
+}
+
+cmd_inject() {
+  need_root inject
+  load_config
+  local type=${1:-} svc=${2:-catalog}
+  valid_service "$svc" || die "unknown service: $svc"
+  case $type in
+    oom)
+      set_resource "$(upper "$svc")_MEMORY_MB" "$PRESET_OOM_MEMORY_MB"
+      cmd_apply >/dev/null
+      ok "$svc memory limit squeezed to ${PRESET_OOM_MEMORY_MB}Mi — expect OOM kills and a restart loop" ;;
+    cpu_starvation)
+      set_resource "$(upper "$svc")_CPUS" "$PRESET_CPU_STARVATION_CPUS"
+      cmd_apply >/dev/null
+      ok "$svc CPU limit squeezed to $PRESET_CPU_STARVATION_CPUS cores — expect failing health checks, latency and restarts" ;;
+    memory_leak)
+      [ "$svc" = catalog ] || die "memory_leak only exists in the catalog"
+      api POST /api/chaos/catalog '{"memory_leak":true}' >/dev/null || die "could not reach $APP_URL"
+      ok "catalog memory leak enabled — OOM kill after about a minute, again after every restart" ;;
+    *) die "usage: aurora-ctl inject oom|cpu_starvation|memory_leak [service]" ;;
+  esac
+  echo "Watch the Ops Console ($APP_URL/#ops) and Instana."
+}
+
+cmd_reset() {
+  load_config
+  api POST /api/chaos/reset >/dev/null || die "could not reach $APP_URL"
+  ok "runtime chaos flags and training scenarios switched off"
+}
+
+cmd_remediate() {
+  need_root remediate
+  load_config
+  local s d actions="" drifted="" unhealthy="" chaos=""
+
+  info "1. diagnose"
+  for s in $(enabled_services); do
+    d=$(drift_of "$s"); local st; st=$(state_of "$s")
+    echo "   $s: state=$st restarts=$(restarts_of "$s")${d:+ drift=yes limits $d}"
+    [ -n "$d" ] && drifted="$drifted $s"
+    [ "$st" = active ] || unhealthy="$unhealthy $s"
+  done
+  chaos=$(api GET /api/chaos 2>/dev/null || true)
+  if [ -n "$chaos" ] && chaos_active "$chaos"; then echo "   runtime chaos flags: ACTIVE $chaos"; else chaos=""; echo "   runtime chaos flags: none"; fi
+
+  if [ -z "$drifted" ] && [ -z "$unhealthy" ] && [ -z "$chaos" ]; then
+    ok "All services match their baseline and are healthy. No action taken."
+    return 0
+  fi
+
+  info "2. remediate"
+  for s in $drifted; do
+    set_resource "$(upper "$s")_MEMORY_MB" "$(conf_get "$AURORA_SHARE/baseline.conf" "$(upper "$s")_MEMORY_MB")"
+    set_resource "$(upper "$s")_CPUS" "$(conf_get "$AURORA_SHARE/baseline.conf" "$(upper "$s")_CPUS")"
+    actions="$actions $s:restore_baseline"
+  done
+  # re-read the restored limits, re-render and restart what changed
+  cmd_apply | sed 's/^/   /'
+  for s in $unhealthy; do
+    case " $drifted " in *" $s "*) continue ;; esac
+    run systemctl restart "$(unit "$s")"
+    actions="$actions $s:restart"
+  done
+
+  # Switch off faulty runtime flags (e.g. the memory leak would keep crashing the catalog).
+  # Retried until both catalog and orders confirm, since they may still be restarting.
+  local i reset="" status=""
+  for i in $(seq 1 24); do
+    reset=$(api POST /api/chaos/reset 2>/dev/null || true)
+    if printf '%s' "$reset" | tr -d ' ' | grep -q '"catalog":"fulfilled","orders":"fulfilled"'; then break; fi
+    reset=""; sleep 5
+  done
+  [ -n "$reset" ] || warn "could not confirm the chaos reset on catalog and orders"
+  [ -z "$chaos" ] || actions="$actions runtime-chaos-flags:reset"
+
+  info "3. verify"
+  for i in $(seq 1 36); do
+    status=$(api GET /api/status 2>/dev/null || true)
+    if [ -n "$status" ] && ! printf '%s' "$status" | tr -d ' ' | grep -Eq '"status":"(down|degraded)"'; then break; fi
+    status=""; sleep 5
+  done
+  [ -n "$status" ] || die "services did not report UP within 3 minutes — check 'aurora-ctl status' and 'aurora-ctl logs <service>'"
+  ok "all services UP"
+
+  info "4. report"
+  echo "   Actions:${actions:- none}"
+  if [ -n "$INSTANA_API_URL" ] && [ -n "$INSTANA_API_TOKEN" ]; then
+    local now; now=$(( $(date +%s) * 1000 ))
+    if curl -fsS -m 10 -X POST "${INSTANA_API_URL%/}/api/releases" \
+        -H "Authorization: apiToken ${INSTANA_API_TOKEN}" -H 'Content-Type: application/json' \
+        -d "{\"name\":\"Aurora auto-remediation (VM): $(echo $actions)\",\"start\":$now}" >/dev/null; then
+      ok "release marker posted to Instana"
+    else
+      warn "could not post the release marker to $INSTANA_API_URL"
+    fi
+  fi
+}
+
+cmd_uninstall() {
+  need_root uninstall
+  local purge=0 s
+  [ "${1:-}" = --purge ] && purge=1
+  for s in loadgen frontend orders catalog redis postgres; do run systemctl stop "$(unit "$s")" 2>/dev/null || true; done
+  rm -f "$QUADLET_DIR"/aurora-*.container "$QUADLET_DIR"/aurora-*.volume "$QUADLET_DIR"/aurora.network
+  run systemctl daemon-reload
+  run podman network rm -f systemd-aurora >/dev/null 2>&1 || true
+  ok "services and units removed"
+  if [ $purge = 1 ]; then
+    run podman volume rm -f systemd-aurora-pgdata systemd-aurora-redisdata >/dev/null 2>&1 || true
+    run podman images --format '{{.Repository}}:{{.Tag}}' | grep '^localhost/aurora-' | xargs -r podman rmi -f >/dev/null 2>&1 || true
+    rm -rf "$AURORA_ETC" "$AURORA_SHARE"
+    rm -f /usr/local/bin/aurora-ctl
+    ok "purged data volumes, images, $AURORA_ETC, $AURORA_SHARE and aurora-ctl"
+  else
+    echo "Data volumes, images and $AURORA_ETC were kept. Use 'aurora-ctl uninstall --purge' to remove everything."
+  fi
+}
+
+usage() {
+  cat <<EOF
+Usage: aurora-ctl <command> [args]
+
+  status                          services, restarts, limits, drift and chaos flags
+  apply                           render config + units, start/restart what changed
+  start|stop|restart [service]    control one or all services
+  logs <service> [-f]             service logs (journald)
+  inject oom [service]            squeeze memory to ${PRESET_OOM_MEMORY_MB}Mi (default: catalog)
+  inject cpu_starvation [service] squeeze CPU to ${PRESET_CPU_STARVATION_CPUS} cores
+  inject memory_leak              enable the catalog memory leak flag
+  reset                           switch off all runtime chaos flags / training scenarios
+  remediate                       diagnose -> restore baseline -> verify -> report
+  uninstall [--purge]             remove the services (--purge: also data, images, config)
+  version
+
+Services: $SERVICES
+Config:   $AURORA_ETC/aurora.conf   Limits: $AURORA_ETC/resources.conf   Baseline: $AURORA_SHARE/baseline.conf
+EOF
+}
+
+main() {
+  local cmd=${1:-help}; [ $# -gt 0 ] && shift
+  case $cmd in
+    apply) cmd_apply ;;
+    start|stop|restart) cmd_systemctl "$cmd" "$@" ;;
+    status) cmd_status ;;
+    logs) cmd_logs "$@" ;;
+    inject) cmd_inject "$@" ;;
+    reset) cmd_reset ;;
+    remediate) cmd_remediate ;;
+    uninstall) cmd_uninstall "$@" ;;
+    version) cat "$AURORA_SHARE/VERSION" ;;
+    help|-h|--help) usage ;;
+    *) usage; exit 1 ;;
+  esac
+}
+
+main "$@"

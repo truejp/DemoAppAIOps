@@ -1,0 +1,7 @@
+# Aurora — private container network. Containers reach each other by name
+# (catalog, orders, postgres, redis, frontend) through the built-in DNS.
+[Unit]
+Description=Aurora container network
+
+[Network]
+Label=app.kubernetes.io/part-of=aurora

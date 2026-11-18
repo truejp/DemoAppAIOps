@@ -6,6 +6,10 @@
  * Background: a fulfillment worker and a restock job run on timers. They are
  * wrapped in Instana SDK entry spans, so they appear as their own traces
  * (orders -> catalog -> PostgreSQL, orders -> Redis) without any user traffic.
+ *
+ * Training faults (POST /api/chaos): error_rate, latency_ms, cpu_hog (blocks the
+ * event loop), fulfillment_failure (background job fails, only visible in logs,
+ * traces and the growing queue) and POST /api/crash (uncaught exception).
  */
 const instanaEnabled = (process.env.INSTANA_ENABLED || 'true').toLowerCase() === 'true';
 if (instanaEnabled) require('@instana/collector')();
@@ -37,10 +41,14 @@ redis.on('error', (err) => log('warn', `Redis: ${err.message}`));
 const catalog = axios.create({ baseURL: CATALOG_URL, timeout: 8000 });
 
 // Persisted in Redis so it survives restarts like a real misbehaving config flag.
-let chaos = { error_rate: 0, latency_ms: 0 };
+const CHAOS_DEFAULTS = { error_rate: 0, latency_ms: 0, cpu_hog: false, fulfillment_failure: false };
+let chaos = { ...CHAOS_DEFAULTS };
 
+// Instana's Node.js collector records console.warn / console.error as log spans
+// (correlated with the active trace), so map levels to the matching console method.
+const CONSOLE = { error: console.error, fatal: console.error, warn: console.warn };
 function log(level, msg) {
-  console.log(`${new Date().toISOString()} ${level.toUpperCase()} [orders] ${msg}`);
+  (CONSOLE[level] || console.log)(`${new Date().toISOString()} ${level.toUpperCase()} [orders] ${msg}`);
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -116,6 +124,7 @@ app.post('/api/orders', async (req, res, next) => {
       err.status = 502;
       throw err;
     }
+    if (chaos.cpu_hog) fraudScore(lines); // synchronous: blocks every other request
 
     const order = {
       id: `AUR-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
@@ -186,6 +195,7 @@ app.post('/api/chaos', async (req, res, next) => {
     const body = req.body || {};
     if ('error_rate' in body) chaos.error_rate = Math.max(0, Math.min(Number(body.error_rate) || 0, 1));
     if ('latency_ms' in body) chaos.latency_ms = Math.max(0, Math.min(Number(body.latency_ms) || 0, 10000));
+    for (const flag of ['cpu_hog', 'fulfillment_failure']) if (flag in body) chaos[flag] = !!body[flag];
     await redis.set('aurora:chaos:orders', JSON.stringify(chaos));
     log('warn', `Chaos settings changed: ${JSON.stringify(chaos)}`);
     res.json(chaos);
@@ -194,12 +204,42 @@ app.post('/api/chaos', async (req, res, next) => {
   }
 });
 
+// One-shot: crash the process with an uncaught exception. Kubernetes restarts the
+// container -> restart count, a Kubernetes event and a gap in the metrics in Instana.
+app.post('/api/crash', (_req, res) => {
+  log('fatal', 'Crash requested: corrupt order payload will be deserialised outside any try/catch');
+  res.status(202).json({ crashing: true, pod: os.hostname() });
+  setTimeout(() => {
+    const payload = JSON.parse('{"id":"AUR-CRASH","lines":null}');
+    // TypeError: Cannot read properties of null (reading 'reduce') -> process exits with code 1.
+    payload.lines.reduce((s, l) => s + l.price_cents, 0);
+  }, 250);
+});
+
 // eslint-disable-next-line no-unused-vars
-app.use((err, _req, res, _next) => {
+app.use((err, req, res, _next) => {
   const status = err.status || err.response?.status || 500;
-  log('error', err.message);
+  log('error', `${req.method} ${req.path} failed with ${status}: ${err.message}${status >= 500 && err.stack ? `\n${err.stack}` : ''}`);
   res.status(status).json({ error: err.message });
 });
+
+// --------------------------------------------------------------------------- cpu hog
+/** "Fraud scoring" done synchronously on the event loop: ~150-250 ms of pure CPU per call. */
+function fraudScore(lines) {
+  const until = Date.now() + 150 + Math.random() * 100;
+  let h = crypto.createHash('sha256');
+  while (Date.now() < until) h = crypto.createHash('sha256').update(h.digest() + JSON.stringify(lines));
+  return h.digest('hex').slice(0, 8);
+}
+
+// While cpu_hog is on, a background "re-scoring" loop also hogs the event loop
+// (~70% of one core): CPU throttling against the 500m limit, event-loop lag and
+// higher latency on *every* endpoint, including the health checks.
+setInterval(() => {
+  if (!chaos.cpu_hog) return;
+  const until = Date.now() + 350;
+  while (Date.now() < until) crypto.createHash('sha256').update(String(Math.random())).digest();
+}, 500);
 
 // --------------------------------------------------------------------------- background jobs
 async function fulfillBatch() {
@@ -208,6 +248,13 @@ async function fulfillBatch() {
     const id = await redis.rpop('aurora:orders:pending');
     if (!id) break;
     ids.push(id);
+  }
+  if (chaos.fulfillment_failure && ids.length) {
+    // Silent failure: the shop keeps working, but nothing gets shipped. The only
+    // signals are error logs, erroneous background traces and a growing queue.
+    await redis.rpush('aurora:orders:pending', ...ids);
+    // Logged once as ERROR by schedule(); the SDK entry span is marked erroneous.
+    throw new Error(`Warehouse API rejected batch of ${ids.length} (HTTP 422: unknown SKU mapping for order ${ids[0]}) — orders re-queued`);
   }
   for (const id of ids) {
     const raw = await redis.get(`aurora:order:${id}`);
@@ -240,7 +287,7 @@ function schedule(name, intervalMs, job) {
     try {
       await traced(name, { job: name }, job);
     } catch (err) {
-      log('warn', `${name} failed: ${err.message}`);
+      log('error', `${name} failed: ${err.message}`);
     } finally {
       setTimeout(run, intervalMs);
     }

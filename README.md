@@ -64,6 +64,7 @@ ansible/
 rulebooks/instana_remediation.yml   EDA rulebook: Instana webhook → "Aurora - Remediate"
 collections/requirements.yml        installed automatically by AAP
 execution-environment/              optional custom EE definition
+offline/                            air-gapped VM variant: build-bundle.sh, Quadlet units, install.sh, aurora-ctl
 ```
 
 ---
@@ -197,6 +198,30 @@ Other scenarios (Inject Failure survey or Chaos lab):
 | `memory_leak` | catalog leaks 4 MiB/s → OOMKilled after about a minute, and again after every restart (flag persisted in PostgreSQL) | restart and switch off the faulty flag |
 | DB latency / error rate (Chaos lab) | slow `pg_sleep` in PostgreSQL, 502s from "payment provider" | switch off the runtime flags |
 
+### Training scenarios: golden signals and MELT
+
+The Ops Console has a **Training scenarios** panel. Each card targets one golden
+signal (Latency, Traffic, Errors, Saturation) and highlights the MELT pillars
+(Metrics, Events, Logs, Traces) that tell the story best. All scenarios write
+WARN/ERROR logs. Instana records `console.warn`/`console.error` (Node.js) and
+Python `logging` at WARNING and above as log spans, linked to the trace that
+wrote them.
+
+| Scenario | Service | Signal | MELT | What happens / what to show in Instana |
+|----------|---------|--------|------|-----------------------------------------|
+| Recommendation bug | catalog | Errors | L T | `/api/recommendations` raises an unhandled `KeyError`. Erroneous calls, the exception on the Flask span, the ERROR log with traceback. |
+| N+1 queries | catalog | Latency | M T | The product list runs 13 queries instead of 1. Latency goes up, PostgreSQL call count ×13, and the trace shows a staircase of DB spans. |
+| DB connection leak | catalog | Saturation → Errors | L M | Connections are never returned. After 12 requests `PoolError: connection pool exhausted` → 503s spread to orders and checkout. Root cause is the catalog, not the DB. Health checks use a separate pool, so the pod stays ready and remediation can reach it. |
+| Event-loop hog | orders | Saturation, Latency | M | Synchronous CPU work on the Node.js event loop. CPU throttling against the 500m limit, event-loop lag, slower checkouts (~16 ms → ~500 ms). |
+| Silent job failure | orders | Errors (hidden) | L T | The background fulfillment worker fails every batch. No user-facing errors, only erroneous `fulfillment-worker` traces, ERROR logs and a growing Queue KPI. |
+| Traffic spike | frontend | Traffic | M | About 40 req/s against the shop API for 90 s. Call rate jumps, so you can discuss whether latency, errors and saturation follow. |
+| Process crash | orders | Errors | E L | Uncaught `TypeError` → process exits → container restart. Kubernetes event, restart count, FATAL log + stack trace, short metric gap. One-shot. |
+| Browser JS error | browser | Errors | L T | Uncaught `TypeError` plus a 404 request from the page. Shows up in Website Monitoring (needs EUM configured). One-shot. |
+
+Toggle scenarios persist like the other chaos flags. **Reset all** (or
+`POST /api/chaos/reset`) switches everything off, and `remediate.yml` treats
+*any* active flag as chaos to reset, so the AIOps loop also cleans these up.
+
 `remediate.yml` is idempotent. On a healthy system it reports
 *"All managed deployments match their baseline and are healthy. No action taken."*
 
@@ -213,6 +238,22 @@ metadata:
 Remediation compares the live container resources to this annotation. It doesn't
 depend on the alert payload, so it works the same whether EDA triggers it or you
 run it by hand. Change `baseline_resources` in `ansible/vars/aurora.yml` to tune it.
+
+---
+
+## Offline / air-gapped VM variant
+
+No OpenShift? You can ship the same demo to a single air-gapped VM (RHEL 9.3+ with Podman):
+
+```bash
+offline/build-bundle.sh            # on a connected machine → dist/aurora-offline-<version>-amd64.tar.gz
+sudo ./install.sh                  # on the VM, from the extracted bundle
+sudo aurora-ctl inject oom         # failure drill
+sudo aurora-ctl remediate          # diagnose → restore baseline → verify → report
+```
+
+Podman and systemd (Quadlet) run the services. `aurora-ctl` is the VM
+counterpart of the inject and remediate playbooks. See [offline/README.md](offline/README.md).
 
 ---
 

@@ -26,7 +26,9 @@ const SERVICES = {
 const PART_OF = process.env.APP_PART_OF || 'aurora';
 
 const http = axios.create({ timeout: 10000 });
-const log = (level, msg) => console.log(`${new Date().toISOString()} ${level.toUpperCase()} [frontend] ${msg}`);
+// console.warn / console.error become Instana log spans; console.log does not.
+const CONSOLE = { error: console.error, warn: console.warn };
+const log = (level, msg) => (CONSOLE[level] || console.log)(`${new Date().toISOString()} ${level.toUpperCase()} [frontend] ${msg}`);
 
 // --------------------------------------------------------------------------- Kubernetes (optional)
 const SA_DIR = '/var/run/secrets/kubernetes.io/serviceaccount';
@@ -161,8 +163,49 @@ app.get('/api/orders/recent', proxy('orders', 'get', '/api/orders/recent'));
 app.get('/api/orders/:id', proxy('orders', 'get', (r) => `/api/orders/${encodeURIComponent(r.params.id)}`));
 app.get('/api/stats', proxy('orders', 'get', '/api/stats'));
 
+// --------------------------------------------------------------------------- traffic spike
+// Golden signal "traffic": the frontend calls its own public API at a high rate,
+// so every request is a real entry span (frontend -> catalog -> PostgreSQL).
+const spike = { until: 0, rps: 0, timer: null, sent: 0, failed: 0 };
+const spikeTargets = ['/api/products', '/api/products', '/api/recommendations', '/api/products?search=honey', '/api/stats'];
+const selfHttp = axios.create({ baseURL: `http://127.0.0.1:${PORT}`, timeout: 10000, headers: { 'User-Agent': 'aurora-traffic-spike/1.0' } });
+
+function stopSpike(reason) {
+  if (!spike.timer) return;
+  clearInterval(spike.timer);
+  spike.timer = null;
+  spike.until = 0;
+  log('warn', `Traffic spike stopped (${reason}): ${spike.sent} requests, ${spike.failed} failed`);
+}
+
+function startSpike(seconds, rps) {
+  stopSpike('restarted');
+  Object.assign(spike, { until: Date.now() + seconds * 1000, rps, sent: 0, failed: 0 });
+  log('warn', `Traffic spike started: ${rps} req/s for ${seconds}s`);
+  spike.timer = setInterval(() => {
+    if (Date.now() > spike.until) return stopSpike('finished');
+    for (let i = 0; i < Math.ceil(rps / 10); i++) {
+      spike.sent++;
+      selfHttp.get(spikeTargets[spike.sent % spikeTargets.length]).catch(() => { spike.failed++; });
+    }
+  }, 100);
+}
+
+const frontendChaos = () => ({ traffic_spike_s: spike.timer ? Math.max(0, Math.round((spike.until - Date.now()) / 1000)) : 0 });
+
+app.post('/api/scenarios/traffic-spike', (req, res) => {
+  const seconds = Math.max(10, Math.min(Number(req.body?.seconds) || 90, 600));
+  const rps = Math.max(5, Math.min(Number(req.body?.rps) || 40, 200));
+  if (req.body?.stop) stopSpike('stopped by user');
+  else startSpike(seconds, rps);
+  res.json(frontendChaos());
+});
+
+// One-shot crash of the orders process (uncaught exception -> container restart).
+app.post('/api/scenarios/crash-orders', proxy('orders', 'post', '/api/crash'));
+
 app.get('/api/chaos', async (_req, res) => {
-  const out = {};
+  const out = { frontend: frontendChaos() };
   await Promise.all(
     Object.entries(SERVICES).map(async ([name, base]) => {
       try { out[name] = (await http.get(`${base}/api/chaos`, { timeout: 2000 })).data; } catch (_) { out[name] = null; }
@@ -172,9 +215,14 @@ app.get('/api/chaos', async (_req, res) => {
 });
 
 app.post('/api/chaos/reset', async (_req, res) => {
+  stopSpike('chaos reset');
   const results = await Promise.allSettled([
-    http.post(`${SERVICES.catalog}/api/chaos`, { latency_ms: 0, memory_leak: false }),
-    http.post(`${SERVICES.orders}/api/chaos`, { latency_ms: 0, error_rate: 0 }),
+    http.post(`${SERVICES.catalog}/api/chaos`, {
+      latency_ms: 0, memory_leak: false, recs_exception: false, n_plus_one: false, pool_leak: false,
+    }),
+    http.post(`${SERVICES.orders}/api/chaos`, {
+      latency_ms: 0, error_rate: 0, cpu_hog: false, fulfillment_failure: false,
+    }),
   ]);
   log('warn', 'Chaos settings reset');
   res.json({ catalog: results[0].status, orders: results[1].status });
@@ -203,7 +251,7 @@ app.get('/api/status', async (_req, res) => {
   ]);
   res.json({
     timestamp: new Date().toISOString(),
-    services: [{ name: 'frontend', status: 'up', latency_ms: 0, info: selfInfo() }, ...services],
+    services: [{ name: 'frontend', status: 'up', latency_ms: 0, info: { ...selfInfo(), chaos: frontendChaos() } }, ...services],
     kubernetes,
   });
 });

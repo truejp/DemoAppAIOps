@@ -1,0 +1,22 @@
+# Rendered by aurora-ctl from /opt/aurora/quadlet — edit the template or resources.conf, not this file.
+[Unit]
+Description=Aurora load generator (synthetic shoppers)
+Wants=aurora-frontend.service
+After=aurora-frontend.service
+StartLimitIntervalSec=0
+
+[Container]
+ContainerName=loadgen
+Image=localhost/aurora-loadgen:@IMAGE_TAG@
+Network=aurora.network
+EnvironmentFile=/etc/aurora/env/loadgen.env
+PodmanArgs=--hostname=loadgen --memory=@LOADGEN_MEMORY_MB@m --memory-swap=@LOADGEN_MEMORY_MB@m --cpus=@LOADGEN_CPUS@
+Label=app.kubernetes.io/part-of=aurora
+Label=app.kubernetes.io/name=loadgen
+
+[Service]
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

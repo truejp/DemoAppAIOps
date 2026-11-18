@@ -5,8 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Aurora Coffee Co.</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>☕</text></svg>">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+  <!-- Non-blocking web fonts: without internet access (air-gapped VM) the page renders
+       immediately with system fonts instead of waiting for fonts.googleapis.com to time out. -->
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
   <link rel="stylesheet" href="/styles.css">
   <!--INSTANA_EUM-->
 </head>
@@ -115,6 +116,18 @@
       <section class="glass panel">
         <h2>Incident timeline</h2>
         <ol id="timeline" class="timeline"><li class="muted">No events yet — everything is calm.</li></ol>
+      </section>
+
+      <section class="glass panel scenarios-panel">
+        <div class="scenarios-head">
+          <h2>Training scenarios <small>golden signals · MELT</small></h2>
+          <div class="legend">
+            <span class="sig sig-latency">Latency</span><span class="sig sig-traffic">Traffic</span><span class="sig sig-errors">Errors</span><span class="sig sig-saturation">Saturation</span>
+            <span class="melt-legend"><b>M</b>etrics <b>E</b>vents <b>L</b>ogs <b>T</b>races</span>
+          </div>
+        </div>
+        <div id="scenarios" class="scenarios"></div>
+        <p class="hint">Every scenario writes WARN/ERROR logs that Instana links to the trace that caused them. Use <b>Reset all</b> in the Chaos lab, or let AAP remediation switch them off.</p>
       </section>
 
       <section class="glass panel chaos">

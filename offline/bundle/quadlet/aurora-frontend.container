@@ -1,0 +1,30 @@
+# Rendered by aurora-ctl from /opt/aurora/quadlet — edit the template or resources.conf, not this file.
+[Unit]
+Description=Aurora frontend (web UI + API gateway)
+Wants=aurora-catalog.service aurora-orders.service
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Container]
+ContainerName=frontend
+Image=localhost/aurora-frontend:@IMAGE_TAG@
+Network=aurora.network
+PublishPort=@AURORA_PORT@:8080
+EnvironmentFile=/etc/aurora/env/frontend.env
+PodmanArgs=--hostname=frontend --memory=@FRONTEND_MEMORY_MB@m --memory-swap=@FRONTEND_MEMORY_MB@m --cpus=@FRONTEND_CPUS@
+HealthCmd=curl -fsS -m 2 http://127.0.0.1:8080/healthz
+HealthInterval=10s
+HealthTimeout=3s
+HealthRetries=3
+HealthStartPeriod=15s
+HealthOnFailure=kill
+Label=app.kubernetes.io/part-of=aurora
+Label=app.kubernetes.io/name=frontend
+
+[Service]
+Restart=always
+RestartSec=5
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target
