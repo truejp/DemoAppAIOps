@@ -9,6 +9,7 @@ aurora_version: "1.0.0"
 # --- Images ------------------------------------------------------------------
 # build_images: true  -> OpenShift BuildConfigs build the images from Git (no registry needed)
 # build_images: false -> pull pre-built images from {{ image_registry }}/aurora-<service>:{{ image_tag }}
+#                        (published by .github/workflows/images.yml, see README "Pre-built images")
 build_images: true
 rebuild_images: false              # start fresh builds even if images already exist
 # build_source: git   -> OpenShift clones git_repo_url (private repo: set git_source_secret)
@@ -17,8 +18,8 @@ build_source: git
 git_repo_url: https://github.com/truejp/DemoAppAIOps.git
 git_ref: main
 git_source_secret: ""              # e.g. a basic-auth secret with a GitHub token (see README)
-image_registry: quay.io/CHANGE_ME
-image_tag: latest
+image_registry: ghcr.io/truejp
+image_tag: latest                  # prefer a fixed release, e.g. "1.0.0" (git tag v1.0.0) or "sha-c1bcb74"
 
 # --- Instana -----------------------------------------------------------------
 # The Instana agent (DaemonSet) is expected to be installed on the cluster already.

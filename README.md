@@ -123,8 +123,43 @@ Shop:        https://aurora-aurora-aiops.apps.<cluster>/
 Ops Console: https://aurora-aurora-aiops.apps.<cluster>/#ops
 ```
 
-Re-run with `rebuild_images=true` after you push code changes. To use pre-built
-images, set `build_images=false` and `image_registry=quay.io/<org>`.
+Re-run with `rebuild_images=true` after you push code changes. To skip the
+in-cluster build, use the pre-built images (next section).
+
+### Pre-built images (GitHub Container Registry)
+
+[`.github/workflows/images.yml`](.github/workflows/images.yml) builds all four
+services for `linux/amd64` and `linux/arm64` and pushes them to GHCR:
+
+| Trigger | Tags on `ghcr.io/truejp/aurora-<svc>` |
+|---------|----------------------------------------|
+| push to `main` (changes under `services/`) | `latest`, `main`, `sha-<short>` |
+| git tag `v1.2.3` | `1.2.3`, `1.2`, `sha-<short>` |
+| pull request | build only, nothing is pushed |
+
+Publish a release:
+
+```bash
+git tag v1.0.0 && git push origin v1.0.0
+```
+
+**One-time setup:** after the first successful run, open each package
+(`aurora-frontend`, `aurora-catalog`, `aurora-orders`, `aurora-loadgen`) under
+*GitHub profile → Packages → Package settings* and set **visibility to Public**.
+Clusters can then pull without a pull secret.
+
+Deploy on any cluster with the pre-built images: in AAP choose
+*Build images in-cluster = false* and an image tag in the **Aurora - Deploy**
+survey, or locally:
+
+```bash
+ansible-playbook ansible/deploy.yml \
+  -e build_images=false -e image_registry=ghcr.io/truejp -e image_tag=1.0.0
+```
+
+The cluster then only needs to reach `ghcr.io` and `quay.io`
+(PostgreSQL, Redis). Use a fixed tag rather than `latest`: the Deployments use
+`imagePullPolicy: Always`, so with `latest` a pod restart can pick up a newer build.
 
 Running locally without AAP works too:
 

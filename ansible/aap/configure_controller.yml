@@ -113,7 +113,10 @@
           description: Deployment options
           spec:
             - { question_name: Namespace, variable: aurora_namespace, type: text, default: aurora-aiops, required: true }
+            - { question_name: Build images in-cluster from Git (false = pull pre-built images), variable: build_images, type: multiplechoice, choices: ["true", "false"], default: "true", required: true }
             - { question_name: Rebuild images from Git, variable: rebuild_images, type: multiplechoice, choices: ["false", "true"], default: "false", required: true }
+            - { question_name: Image registry (pre-built images only), variable: image_registry, type: text, default: ghcr.io/truejp, required: false }
+            - { question_name: Image tag (pre-built images only), variable: image_tag, type: text, default: latest, required: false }
             - { question_name: Instana EUM key (optional), variable: instana_eum_key, type: text, default: "", required: false }
             - { question_name: Instana EUM reporting URL (optional), variable: instana_eum_url, type: text, default: "", required: false }
 
